@@ -1,0 +1,36 @@
+# Core Backend & API
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+websockets>=13.0
+python-dotenv>=1.0.1
+python-multipart>=0.0.12
+pydantic>=2.8.0
+email-validator>=2.2.0
+
+# Database (SQLite built-in; install psycopg2-binary or pymysql for Postgres/MySQL)
+SQLAlchemy>=2.0.30
+# psycopg2-binary>=2.9.9   # Uncomment for PostgreSQL
+# pymysql>=1.1.1           # Uncomment for MySQL
+
+# Security
+pwdlib[argon2]>=0.2.0
+
+# Computer Vision & Core ML
+opencv-python>=4.10.0
+numpy>=1.26.0
+scipy>=1.13.0
+scikit-learn>=1.5.0
+pillow>=10.4.0
+matplotlib>=3.9.0
+pandas>=2.2.0
+
+# Deep Learning & Specialized Vision (Install for full YOLO + MediaPipe mode)
+# Note: mediapipe currently has wheels for Python 3.9-3.12 on most platforms.
+# On Python 3.13 without mediapipe, the backend automatically uses its real OpenCV fallback.
+mediapipe>=0.10.14; python_version < "3.13"
+ultralytics>=8.3.0
+torch>=2.3.0
+torchvision>=0.18.0
+
+# Optional HTTP client for webhook emergency notifications & testing
+httpx>=0.27.0

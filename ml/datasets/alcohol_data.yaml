@@ -1,0 +1,16 @@
+# YOLO Dataset Configuration for Alcohol-Related Container Detection
+# Place converted images/labels under ml/datasets/alcohol/ following Ultralytics layout:
+#   alcohol/images/train, alcohol/images/val, alcohol/images/test
+#   alcohol/labels/train, alcohol/labels/val, alcohol/labels/test
+
+path: ./ml/datasets/alcohol
+train: images/train
+val: images/val
+test: images/test
+
+names:
+  0: alcohol_bottle
+  1: beer_can
+  2: wine_glass
+  3: liquor_bottle
+  4: drinking_cup

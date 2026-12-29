@@ -1,0 +1,451 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  Cpu,
+  HeartPulse,
+  Play,
+  RotateCcw,
+  Save,
+  Square,
+  Volume2,
+  VolumeX,
+  Wine,
+} from 'lucide-react';
+import AlertBanner from '../components/AlertBanner';
+import { RiskTimelineChart } from '../components/Charts';
+import RiskGauge from '../components/RiskGauge';
+import VideoFeed from '../components/VideoFeed';
+import { api, getToken } from '../services/api';
+import { MonitorSocket } from '../services/monitorSocket';
+
+export default function Monitor() {
+  const [isMonitoring, setIsMonitoring] = useState(false);
+  const [sessionId, setSessionId] = useState(null);
+  const [wsState, setWsState] = useState('disconnected');
+  const [runtimeStatus, setRuntimeStatus] = useState(null);
+  const [telemetry, setTelemetry] = useState(null);
+  const [riskHistory, setRiskHistory] = useState([]);
+  const [activeAlert, setActiveAlert] = useState(null);
+  const [recentSessionAlerts, setRecentSessionAlerts] = useState([]);
+  const [audioEnabled, setAudioEnabled] = useState(true);
+  const [cameraError, setCameraError] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+
+  // Driver profile drawer
+  const [profile, setProfile] = useState(null);
+  const [profileSaving, setProfileSaving] = useState(false);
+  const [profileSavedMsg, setProfileSavedMsg] = useState('');
+
+  const socketRef = useRef(null);
+
+  useEffect(() => {
+    api.monitorStatus().then(setRuntimeStatus).catch(() => {});
+    api.getProfile().then(setProfile).catch(() => {});
+    return () => {
+      socketRef.current?.disconnect();
+    };
+  }, []);
+
+  const handleStart = async () => {
+    setErrorMsg('');
+    setCameraError('');
+    try {
+      const sess = await api.startSession('Primary Webcam');
+      setSessionId(sess.id);
+      setRiskHistory([]);
+      setRecentSessionAlerts([]);
+      setActiveAlert(null);
+
+      const socket = new MonitorSocket({
+        token: getToken(),
+        sessionId: sess.id,
+        onOpen: () => setWsState('connected'),
+        onClose: () => setWsState('disconnected'),
+        onError: () => setWsState('error'),
+        onMessage: (msg) => {
+          if (msg.type === 'ready') {
+            setRuntimeStatus((prev) => ({ ...(prev || {}), engines: msg.engines }));
+            return;
+          }
+          if (msg.type === 'error') {
+            setErrorMsg(msg.detail || 'Frame analysis error.');
+            return;
+          }
+          if (msg.type === 'telemetry') {
+            setTelemetry(msg);
+            const label = new Date(msg.timestamp * 1000).toLocaleTimeString([], {
+              minute: '2-digit',
+              second: '2-digit',
+            });
+            setRiskHistory((prev) => [
+              ...prev.slice(-39),
+              {
+                label,
+                overall: Math.round(msg.risk?.overall_score ?? 0),
+                drowsiness: Math.round(msg.drowsiness?.score ?? 0),
+                alcohol: Math.round(msg.alcohol?.score ?? 0),
+                distress: Math.round(msg.distress?.score ?? 0),
+              },
+            ]);
+            if (Array.isArray(msg.saved_incidents) && msg.saved_incidents.length > 0) {
+              const latest = msg.saved_incidents[msg.saved_incidents.length - 1];
+              setActiveAlert(latest);
+              setRecentSessionAlerts((prev) => [...msg.saved_incidents.reverse(), ...prev].slice(0, 8));
+            }
+          }
+        },
+      });
+      socket.connect();
+      socketRef.current = socket;
+      setIsMonitoring(true);
+    } catch (err) {
+      setErrorMsg(err.message || 'Could not start monitoring session.');
+    }
+  };
+
+  const handleStop = async () => {
+    setIsMonitoring(false);
+    socketRef.current?.disconnect();
+    socketRef.current = null;
+    setWsState('disconnected');
+    if (sessionId) {
+      try {
+        await api.endSession(sessionId);
+      } catch {
+        // Ignore end error on cleanup
+      }
+      setSessionId(null);
+    }
+  };
+
+  const handleReset = () => {
+    socketRef.current?.sendReset();
+    setRiskHistory([]);
+    setActiveAlert(null);
+  };
+
+  const handleFrameCapture = useCallback((dataUrl) => {
+    if (socketRef.current?.isReady()) {
+      socketRef.current.sendFrame(dataUrl);
+    }
+  }, []);
+
+  const handleProfileSave = async (e) => {
+    e.preventDefault();
+    if (!profile) return;
+    setProfileSaving(true);
+    setProfileSavedMsg('');
+    try {
+      const updated = await api.updateProfile({
+        full_name: profile.full_name,
+        vehicle_plate: profile.vehicle_plate,
+        vehicle_model: profile.vehicle_model,
+        emergency_contact_name: profile.emergency_contact_name,
+        emergency_contact_email: profile.emergency_contact_email,
+        emergency_contact_phone: profile.emergency_contact_phone,
+      });
+      setProfile(updated);
+      setProfileSavedMsg('Emergency contact saved.');
+    } catch (err) {
+      setProfileSavedMsg(err.message || 'Failed to save profile.');
+    } finally {
+      setProfileSaving(false);
+    }
+  };
+
+  const drowsy = telemetry?.drowsiness;
+  const alcohol = telemetry?.alcohol;
+  const distress = telemetry?.distress;
+  const engines = telemetry?.engines || {
+    drowsiness: runtimeStatus?.drowsiness_engine,
+    alcohol: runtimeStatus?.yolo_status,
+    distress: runtimeStatus?.distress_engine,
+  };
+
+  return (
+    <div className="mx-auto max-w-7xl space-y-5 px-4 py-6 sm:px-6">
+      {/* Control Header */}
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h2 className="text-xl font-bold text-white">Live Driver Monitoring</h2>
+          <p className="text-xs text-slate-400">
+            Session: {sessionId ? `#${sessionId}` : 'None'} · WebSocket:{' '}
+            <span
+              className={
+                wsState === 'connected'
+                  ? 'text-emerald-400'
+                  : wsState === 'error'
+                  ? 'text-rose-400'
+                  : 'text-slate-400'
+              }
+            >
+              {wsState}
+            </span>
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setAudioEnabled((v) => !v)}
+            className="btn-secondary"
+          >
+            {audioEnabled ? <Volume2 className="h-4 w-4 text-emerald-400" /> : <VolumeX className="h-4 w-4 text-slate-400" />}
+            <span>{audioEnabled ? 'Audio On' : 'Muted'}</span>
+          </button>
+
+          {isMonitoring && (
+            <button type="button" onClick={handleReset} className="btn-secondary">
+              <RotateCcw className="h-4 w-4" />
+              <span>Reset State</span>
+            </button>
+          )}
+
+          {!isMonitoring ? (
+            <button type="button" onClick={handleStart} className="btn-primary">
+              <Play className="h-4 w-4" />
+              <span>Start Monitoring</span>
+            </button>
+          ) : (
+            <button type="button" onClick={handleStop} className="btn-danger">
+              <Square className="h-4 w-4" />
+              <span>Stop Session</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {errorMsg && (
+        <div className="rounded-xl border border-rose-500/40 bg-rose-950/50 px-4 py-2.5 text-sm text-rose-200">
+          {errorMsg}
+        </div>
+      )}
+
+      {/* Active alert banner */}
+      <AlertBanner
+        alert={activeAlert}
+        audioEnabled={audioEnabled}
+        onToggleAudio={() => setAudioEnabled((v) => !v)}
+        onDismiss={() => setActiveAlert(null)}
+      />
+
+      {/* Engine Readiness Bar */}
+      <div className="grid gap-3 sm:grid-cols-3">
+        <div className="card flex items-center gap-3 p-3.5 text-xs">
+          <Cpu className="h-4 w-4 shrink-0 text-sky-400" />
+          <div>
+            <p className="font-semibold text-slate-200">Drowsiness Engine</p>
+            <p className="text-slate-400">{engines.drowsiness || 'loading...'}</p>
+          </div>
+        </div>
+        <div className="card flex items-center gap-3 p-3.5 text-xs">
+          <Wine className="h-4 w-4 shrink-0 text-amber-400" />
+          <div>
+            <p className="font-semibold text-slate-200">Alcohol / YOLO Engine</p>
+            <p className="text-slate-400">{engines.yolo_status || engines.alcohol || 'loading...'}</p>
+          </div>
+        </div>
+        <div className="card flex items-center gap-3 p-3.5 text-xs">
+          <HeartPulse className="h-4 w-4 shrink-0 text-rose-400" />
+          <div>
+            <p className="font-semibold text-slate-200">Distress Engine</p>
+            <p className="text-slate-400">{engines.distress || 'loading...'}</p>
+          </div>
+        </div>
+      </div>
+
+      {/* Main Grid */}
+      <div className="grid gap-5 lg:grid-cols-12">
+        {/* Left: Live Video Feed + Risk Timeline */}
+        <div className="space-y-5 lg:col-span-7">
+          <VideoFeed
+            isMonitoring={isMonitoring}
+            telemetry={telemetry}
+            onFrameCapture={handleFrameCapture}
+            cameraError={cameraError}
+            onCameraError={setCameraError}
+          />
+
+          <div className="card p-5">
+            <div className="mb-3 flex items-center justify-between">
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Activity className="h-4 w-4 text-sky-400" />
+                Real-Time Risk Score Timeline
+              </h3>
+              <span className="text-[11px] text-slate-400">Last 40 samples</span>
+            </div>
+            <RiskTimelineChart history={riskHistory} />
+          </div>
+        </div>
+
+        {/* Right: Risk Gauge + Detailed Metrics + Explainability */}
+        <div className="space-y-5 lg:col-span-5">
+          <RiskGauge
+            risk={telemetry?.risk}
+            drowsiness={drowsy}
+            alcohol={alcohol}
+            distress={distress}
+          />
+
+          {/* Detailed Biometrics */}
+          <div className="card p-5">
+            <h3 className="mb-3 text-sm font-semibold text-white">Live Vision Metrics</h3>
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <MetricTile
+                label="EAR (Left / Right)"
+                value={
+                  drowsy?.ear != null
+                    ? `${drowsy.ear.toFixed(3)} (${drowsy.left_ear?.toFixed(2)}/${drowsy.right_ear?.toFixed(2)})`
+                    : 'N/A (CV fallback)'
+                }
+              />
+              <MetricTile
+                label="MAR (Mouth)"
+                value={drowsy?.mar != null ? drowsy.mar.toFixed(3) : '—'}
+              />
+              <MetricTile
+                label="Blink Rate / Count"
+                value={drowsy ? `${drowsy.blink_rate_per_min}/min (${drowsy.blink_count})` : '—'}
+              />
+              <MetricTile
+                label="PERCLOS"
+                value={drowsy ? `${Math.round(drowsy.perclos * 100)}%` : '—'}
+              />
+              <MetricTile
+                label="Head Pose (P/Y/R)"
+                value={
+                  drowsy?.head_pitch != null
+                    ? `${drowsy.head_pitch}° / ${drowsy.head_yaw}° / ${drowsy.head_roll ?? 0}°`
+                    : '—'
+                }
+              />
+              <MetricTile
+                label="Motion Energy"
+                value={distress ? distress.motion_energy.toFixed(2) : '—'}
+              />
+              <MetricTile
+                label="Containers (YOLO)"
+                value={alcohol ? `${alcohol.containers_detected?.length ?? 0} detected` : '—'}
+              />
+              <MetricTile
+                label="Yaw Sway (σ)"
+                value={alcohol ? `${alcohol.yaw_std_deg}°` : '—'}
+              />
+            </div>
+          </div>
+
+          {/* Explainable Detection Panel */}
+          <div className="card p-5">
+            <h3 className="mb-2.5 flex items-center gap-2 text-sm font-semibold text-white">
+              <AlertTriangle className="h-4 w-4 text-amber-400" />
+              Explainable Detection Cues
+            </h3>
+            {telemetry?.risk?.reasons?.length ? (
+              <ul className="space-y-1.5 text-xs text-slate-300">
+                {telemetry.risk.reasons.map((r, idx) => (
+                  <li key={idx} className="rounded-lg border border-slate-800 bg-cockpit-950/70 px-3 py-1.5">
+                    {r}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-xs text-slate-500">
+                No abnormal indicators detected in the current frame window.
+              </p>
+            )}
+
+            <div className="mt-4 space-y-2 border-t border-slate-800 pt-3 text-[11px] text-slate-400">
+              <p>
+                <strong className="text-amber-300">Alcohol Notice:</strong> Visual cues indicate
+                possible impairment risk only; camera cannot measure BAC or confirm intake.
+              </p>
+              <p>
+                <strong className="text-rose-300">Medical Notice:</strong> Camera cannot diagnose a
+                heart attack; alerts indicate unusual posture or unresponsiveness requiring medical assessment.
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Bottom Row: Session Alerts + Emergency Contact Profile */}
+      <div className="grid gap-5 lg:grid-cols-2">
+        <div className="card p-5">
+          <h3 className="mb-3 text-sm font-semibold text-white">Recent Session Incidents</h3>
+          {recentSessionAlerts.length === 0 ? (
+            <p className="text-xs text-slate-500">No incidents triggered during this session.</p>
+          ) : (
+            <div className="space-y-2">
+              {recentSessionAlerts.map((inc) => (
+                <div
+                  key={inc.id}
+                  className="flex items-start justify-between rounded-xl border border-slate-800 bg-cockpit-950/70 p-3 text-xs"
+                >
+                  <div>
+                    <span className="font-semibold uppercase text-amber-300">
+                      {inc.severity} · {inc.category.replace(/_/g, ' ')}
+                    </span>
+                    <p className="mt-0.5 text-slate-200">{inc.summary}</p>
+                  </div>
+                  <span className="tabular-nums text-slate-400">{Math.round(inc.risk_score)}/100</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <form onSubmit={handleProfileSave} className="card p-5">
+          <h3 className="mb-3 text-sm font-semibold text-white">Emergency Contact &amp; Vehicle Profile</h3>
+          {profile ? (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <input
+                className="input-field"
+                placeholder="Vehicle Plate"
+                value={profile.vehicle_plate || ''}
+                onChange={(e) => setProfile({ ...profile, vehicle_plate: e.target.value })}
+              />
+              <input
+                className="input-field"
+                placeholder="Vehicle Model"
+                value={profile.vehicle_model || ''}
+                onChange={(e) => setProfile({ ...profile, vehicle_model: e.target.value })}
+              />
+              <input
+                className="input-field"
+                placeholder="Emergency Contact Name"
+                value={profile.emergency_contact_name || ''}
+                onChange={(e) => setProfile({ ...profile, emergency_contact_name: e.target.value })}
+              />
+              <input
+                type="email"
+                className="input-field"
+                placeholder="Emergency Contact Email"
+                value={profile.emergency_contact_email || ''}
+                onChange={(e) => setProfile({ ...profile, emergency_contact_email: e.target.value })}
+              />
+              <div className="flex items-center justify-between sm:col-span-2">
+                <span className="text-xs text-slate-400">{profileSavedMsg}</span>
+                <button type="submit" disabled={profileSaving} className="btn-secondary">
+                  <Save className="h-4 w-4" />
+                  <span>{profileSaving ? 'Saving...' : 'Save Profile'}</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <p className="text-xs text-slate-500">Loading profile...</p>
+          )}
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function MetricTile({ label, value }) {
+  return (
+    <div className="rounded-xl border border-slate-800/80 bg-cockpit-950/70 p-2.5">
+      <p className="text-[11px] text-slate-400">{label}</p>
+      <p className="mt-0.5 font-semibold tabular-nums text-slate-100">{value}</p>
+    </div>
+  );
+}

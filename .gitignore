@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+backend/.env
+frontend/.env*
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Logs & Ultralytics runs
+*.log
+runs/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+
+# ML artifacts & datasets (keep READMEs and yaml templates)
+ml/datasets/*
+!ml/datasets/README.md
+!ml/datasets/*.yaml
+ml/weights/*.pt
+ml/weights/*.onnx
+ml/weights/*.pth
+ml/evaluation/outputs/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
