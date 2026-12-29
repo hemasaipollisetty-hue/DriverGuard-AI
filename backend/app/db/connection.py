@@ -10,8 +10,18 @@ from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from backend.app.config import settings
 
 
+def _normalize_database_url(url: str) -> str:
+    """Normalize Render PostgreSQL connection URLs for SQLAlchemy + psycopg2."""
+    raw = (url or "").strip()
+    if raw.startswith("postgres://"):
+        return "postgresql+psycopg2://" + raw[len("postgres://"):]
+    if raw.startswith("postgresql://"):
+        return "postgresql+psycopg2://" + raw[len("postgresql://"):]
+    return raw
+
+
 def _build_engine():
-    url = settings.database_url
+    url = _normalize_database_url(settings.database_url)
     connect_args = {}
     if url.startswith("sqlite"):
         connect_args["check_same_thread"] = False

@@ -1,0 +1,49 @@
+# ============================================================
+# Render (Linux, Python 3.11.9) Deployment Requirements
+# Separate from local Windows backend/requirements.txt.
+#
+# Recommended Render Build Command (installs CPU-only PyTorch FIRST
+# so pip never downloads multi-GB CUDA wheels from PyPI):
+#   pip install --upgrade pip && pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.3.0" "torchvision>=0.18.0" && pip install -r backend/requirements-render.txt
+#
+# Optional fallback ONLY if Render reports `ImportError: libGL.so.1`:
+#   pip uninstall -y opencv-python opencv-contrib-python && pip install --no-deps "opencv-contrib-python-headless==4.10.0.84"
+#
+# Note on the optional headless fallback:
+#   Replacing both OpenCV wheels with opencv-contrib-python-headless leaves one
+#   headless cv2 wheel with no libGL.so.1 dependency, but can cause two pip
+#   dependency metadata warnings (`pip check`) because mediapipe==0.10.21
+#   declares `opencv-contrib-python` and ultralytics declares `opencv-python`.
+# ============================================================
+
+# Core Backend & API
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+websockets>=13.0
+python-dotenv>=1.0.1
+python-multipart>=0.0.12
+pydantic>=2.8.0
+email-validator>=2.2.0
+
+# Database (PostgreSQL for Render + built-in SQLite support)
+SQLAlchemy>=2.0.30
+psycopg2-binary>=2.9.9
+
+# Security
+pwdlib[argon2]>=0.2.0
+
+# Pinned Vision & ML Compatibility Stack (Python 3.11, legacy mp.solutions API)
+numpy==1.26.4
+protobuf>=4.25.3,<5
+opencv-python==4.10.0.84
+opencv-contrib-python==4.10.0.84
+mediapipe==0.10.21
+ultralytics>=8.3.0
+
+# Scientific & Utility Libraries
+scipy>=1.13.0
+scikit-learn>=1.5.0
+pillow>=10.4.0
+matplotlib>=3.9.0
+pandas>=2.2.0
+httpx>=0.27.0

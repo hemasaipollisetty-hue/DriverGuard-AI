@@ -1,4 +1,8 @@
-const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
+function stripTrailingSlash(url) {
+  return (url || '').trim().replace(/\/+$/, '');
+}
+
+const API_BASE = stripTrailingSlash(import.meta.env.VITE_API_BASE_URL || '');
 
 const TOKEN_KEY = 'dms_access_token';
 const USER_KEY = 'dms_user';
@@ -48,7 +52,7 @@ async function request(path, options = {}) {
     });
   } catch {
     throw new Error(
-      'Cannot reach the backend API server (http://127.0.0.1:8000). Make sure the FastAPI server is running.'
+      'Cannot reach the backend API server. Please try again shortly or verify the server is running.'
     );
   }
 
@@ -80,7 +84,7 @@ async function request(path, options = {}) {
     }
     if (response.status >= 500 && !contentType.includes('application/json')) {
       throw new Error(
-        'Backend server is unreachable on http://127.0.0.1:8000. Please start FastAPI with uvicorn.'
+        'Backend API server is temporarily unavailable. Please try again shortly.'
       );
     }
     throw new Error(message);
@@ -141,10 +145,12 @@ export const api = {
 };
 
 export function buildMonitorWsUrl(token, sessionId) {
-  const configured = import.meta.env.VITE_WS_BASE_URL;
+  const configured = stripTrailingSlash(import.meta.env.VITE_WS_BASE_URL || '');
   let origin;
   if (configured) {
-    origin = configured.replace(/\/$/, '');
+    origin = configured.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://');
+  } else if (API_BASE) {
+    origin = API_BASE.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://');
   } else {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     origin = `${protocol}//${window.location.host}`;
