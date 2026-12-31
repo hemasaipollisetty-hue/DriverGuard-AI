@@ -156,7 +156,7 @@ class DrowsinessDetector:
                 self._face_mesh = mp.solutions.face_mesh.FaceMesh(
                     static_image_mode=False,
                     max_num_faces=1,
-                    refine_landmarks=True,
+                    refine_landmarks=False,
                     min_detection_confidence=0.5,
                     min_tracking_confidence=0.5,
                 )
@@ -303,10 +303,19 @@ class DrowsinessDetector:
             status = "alert"
         return score, status, reasons
 
-    def _analyze_with_mediapipe(self, frame_bgr: np.ndarray, timestamp: float, brightness: float) -> DrowsinessResult:
+    def _analyze_with_mediapipe(
+        self,
+        frame_bgr: np.ndarray,
+        timestamp: float,
+        brightness: float,
+        frame_rgb: Optional[np.ndarray] = None,
+    ) -> DrowsinessResult:
         h, w = frame_bgr.shape[:2]
-        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        rgb.flags.writeable = False
+        if frame_rgb is not None:
+            rgb = frame_rgb
+        else:
+            rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+            rgb.flags.writeable = False
         results = self._face_mesh.process(rgb)
 
         if not results.multi_face_landmarks:
@@ -512,9 +521,15 @@ class DrowsinessDetector:
             brightness=brightness,
         )
 
-    def analyze(self, frame_bgr: np.ndarray, timestamp: float) -> DrowsinessResult:
+    def analyze(
+        self,
+        frame_bgr: np.ndarray,
+        timestamp: float,
+        *,
+        frame_rgb: Optional[np.ndarray] = None,
+    ) -> DrowsinessResult:
         """Analyze one BGR video frame and update temporal state."""
         gray_mean = float(np.mean(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)))
         if self.use_mediapipe and self._face_mesh is not None:
-            return self._analyze_with_mediapipe(frame_bgr, timestamp, gray_mean)
+            return self._analyze_with_mediapipe(frame_bgr, timestamp, gray_mean, frame_rgb=frame_rgb)
         return self._analyze_with_opencv_fallback(frame_bgr, timestamp, gray_mean)

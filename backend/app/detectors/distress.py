@@ -27,10 +27,18 @@ from backend.app.detectors.types import BoundingBox, DistressResult, DrowsinessR
 class CardiacDistressDetector:
     """Stateful posture, head-droop, and unresponsiveness visual detector."""
 
-    def __init__(self, thresholds: Optional[ThresholdConfig] = None, enable_mediapipe: Optional[bool] = None):
+    def __init__(
+        self,
+        thresholds: Optional[ThresholdConfig] = None,
+        enable_mediapipe: Optional[bool] = None,
+        pose_interval_sec: float = 0.40,
+        pose_cache_ttl_sec: float = 0.75,
+    ):
         self.t = thresholds or settings.thresholds
         self._pose = None
         self._engine_name = "opencv_posture_and_motion"
+        self._pose_interval_sec = max(0.0, float(pose_interval_sec))
+        self._pose_cache_ttl_sec = max(0.0, float(pose_cache_ttl_sec))
 
         should_try_mp = settings.enable_mediapipe if enable_mediapipe is None else enable_mediapipe
         if should_try_mp:
@@ -45,6 +53,8 @@ class CardiacDistressDetector:
         self._last_drop_ts: Optional[float] = None
         self._face_lost_since: Optional[float] = None
         self._motion_history: Deque[float] = deque(maxlen=30)
+        self._last_nose_shoulder_delta: Optional[float] = None
+        self._last_pose_ts: Optional[float] = None
 
     def _init_mediapipe_pose(self) -> None:
         try:
@@ -75,6 +85,8 @@ class CardiacDistressDetector:
         self._last_drop_ts = None
         self._face_lost_since = None
         self._motion_history.clear()
+        self._last_nose_shoulder_delta = None
+        self._last_pose_ts = None
 
     def close(self) -> None:
         if self._pose is not None:
@@ -115,21 +127,47 @@ class CardiacDistressDetector:
         self._baseline_luma = 0.99 * self._baseline_luma + 0.01 * luma
         return pct_shift
 
-    def _shoulder_drop_from_pose(self, frame_bgr: np.ndarray) -> Optional[float]:
+    def _shoulder_drop_from_pose(
+        self,
+        frame_bgr: np.ndarray,
+        timestamp: Optional[float] = None,
+        *,
+        force: bool = False,
+        frame_rgb: Optional[np.ndarray] = None,
+    ) -> Optional[float]:
         if self._pose is None:
             return None
+
+        if timestamp is not None and self._last_pose_ts is not None:
+            age = timestamp - self._last_pose_ts
+            if age < 0.0:
+                # Timestamp moved backwards: invalidate cached Pose state and refresh.
+                force = True
+            elif not force and age < self._pose_interval_sec and age <= self._pose_cache_ttl_sec:
+                return self._last_nose_shoulder_delta
+
         try:
-            rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+            if frame_rgb is not None:
+                rgb = frame_rgb
+            else:
+                rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                rgb.flags.writeable = False
             res = self._pose.process(rgb)
             if not res.pose_landmarks:
-                return None
-            lms = res.pose_landmarks.landmark
-            # 0 = nose, 11 = left shoulder, 12 = right shoulder
-            nose_y = float(lms[0].y)
-            shoulder_y = (float(lms[11].y) + float(lms[12].y)) / 2.0
-            # Positive if nose approaches or falls below shoulder line
-            return nose_y - shoulder_y
+                delta: Optional[float] = None
+            else:
+                lms = res.pose_landmarks.landmark
+                # 0 = nose, 11 = left shoulder, 12 = right shoulder
+                nose_y = float(lms[0].y)
+                shoulder_y = (float(lms[11].y) + float(lms[12].y)) / 2.0
+                # Positive if nose approaches or falls below shoulder line
+                delta = nose_y - shoulder_y
+            self._last_nose_shoulder_delta = delta
+            self._last_pose_ts = timestamp
+            return delta
         except Exception:
+            self._last_nose_shoulder_delta = None
+            self._last_pose_ts = None
             return None
 
     def analyze(
@@ -137,6 +175,8 @@ class CardiacDistressDetector:
         frame_bgr: np.ndarray,
         timestamp: float,
         drowsiness: DrowsinessResult,
+        *,
+        frame_rgb: Optional[np.ndarray] = None,
     ) -> DistressResult:
         h, w = frame_bgr.shape[:2]
         motion_energy = self._compute_motion_energy(frame_bgr)
@@ -185,10 +225,18 @@ class CardiacDistressDetector:
                 if (timestamp - self._face_lost_since) >= self.t.face_lost_after_drop_sec:
                     face_lost_after_drop = True
 
-        # Optional MediaPipe Pose nose-to-shoulder collapse check
-        nose_shoulder_delta = self._shoulder_drop_from_pose(frame_bgr)
-        if nose_shoulder_delta is not None and nose_shoulder_delta > -0.04:
-            head_drooping = True
+        # Optional MediaPipe Pose nose-to-shoulder collapse check.
+        # Skip redundant Pose inference when Face Mesh already confirms head drooping.
+        if not head_drooping:
+            force_pose = (not drowsiness.face_detected) or (posture_drop_ratio >= self.t.posture_drop_ratio)
+            nose_shoulder_delta = self._shoulder_drop_from_pose(
+                frame_bgr,
+                timestamp=timestamp,
+                force=force_pose,
+                frame_rgb=frame_rgb,
+            )
+            if nose_shoulder_delta is not None and nose_shoulder_delta > -0.04:
+                head_drooping = True
 
         # Track prolonged head droop
         if head_drooping:

@@ -77,9 +77,14 @@ class MonitoringPipeline:
         ts = time.time() if timestamp is None else timestamp
         h, w = frame_bgr.shape[:2]
 
-        drowsiness_res = self.drowsiness.analyze(frame_bgr, ts)
+        frame_rgb = None
+        if self.drowsiness.use_mediapipe or self.distress._pose is not None:
+            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+            frame_rgb.flags.writeable = False
+
+        drowsiness_res = self.drowsiness.analyze(frame_bgr, ts, frame_rgb=frame_rgb)
         alcohol_res = self.alcohol.analyze(frame_bgr, ts, drowsiness_res)
-        distress_res = self.distress.analyze(frame_bgr, ts, drowsiness_res)
+        distress_res = self.distress.analyze(frame_bgr, ts, drowsiness_res, frame_rgb=frame_rgb)
         risk = self.risk_engine.evaluate(ts, drowsiness_res, alcohol_res, distress_res)
 
         elapsed_ms = (time.perf_counter() - t_start) * 1000.0

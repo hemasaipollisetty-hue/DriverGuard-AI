@@ -125,6 +125,8 @@ export default function Monitor() {
     setActiveAlert(null);
   };
 
+  const canCaptureFrame = useCallback(() => Boolean(socketRef.current?.isReady()), []);
+
   const handleFrameCapture = useCallback((dataUrl) => {
     if (socketRef.current?.isReady()) {
       socketRef.current.sendFrame(dataUrl);
@@ -262,6 +264,7 @@ export default function Monitor() {
           <VideoFeed
             isMonitoring={isMonitoring}
             telemetry={telemetry}
+            canCapture={canCaptureFrame}
             onFrameCapture={handleFrameCapture}
             cameraError={cameraError}
             onCameraError={setCameraError}

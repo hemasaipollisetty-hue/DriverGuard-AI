@@ -12,6 +12,7 @@ const BOX_COLORS = {
 export default function VideoFeed({
   isMonitoring,
   telemetry,
+  canCapture,
   onFrameCapture,
   captureIntervalMs = 220,
   cameraError,
@@ -79,6 +80,7 @@ export default function VideoFeed({
   useEffect(() => {
     if (!isMonitoring || !cameraReady) return;
     const id = setInterval(() => {
+      if (canCapture && !canCapture()) return;
       const video = videoRef.current;
       const canvas = captureCanvasRef.current;
       if (!video || !canvas || video.readyState < 2) return;
@@ -95,7 +97,7 @@ export default function VideoFeed({
     }, captureIntervalMs);
 
     return () => clearInterval(id);
-  }, [isMonitoring, cameraReady, captureIntervalMs, onFrameCapture]);
+  }, [isMonitoring, cameraReady, captureIntervalMs, canCapture, onFrameCapture]);
 
   // Draw detection bounding boxes and landmarks on overlay canvas
   useEffect(() => {

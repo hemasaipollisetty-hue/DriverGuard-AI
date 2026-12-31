@@ -74,6 +74,16 @@ class AlcoholRiskDetector:
         self._last_detections: List[Dict[str, Any]] = []
         self._last_boxes: List[BoundingBox] = []
 
+    def _configure_torch_threads(self, num_threads: int = 2) -> None:
+        """Limit PyTorch CPU threads safely to reduce contention with MediaPipe XNNPACK."""
+        try:
+            import torch  # type: ignore
+
+            if not torch.cuda.is_available() and torch.get_num_threads() != num_threads:
+                torch.set_num_threads(num_threads)
+        except Exception:
+            pass
+
     def _init_yolo(self, custom_weights: Path, fallback_weights: Path) -> None:
         try:
             from ultralytics import YOLO  # type: ignore
@@ -81,6 +91,8 @@ class AlcoholRiskDetector:
             self._yolo_status = "ultralytics_not_installed"
             self._engine_name = "behavioral_only"
             return
+
+        self._configure_torch_threads(2)
 
         if custom_weights.exists():
             try:
@@ -131,6 +143,8 @@ class AlcoholRiskDetector:
         allowed = CUSTOM_ALCOHOL_CLASSES if self._is_custom else COCO_CONTAINER_CLASSES
         results = self._model.predict(
             source=frame_bgr,
+            imgsz=320,
+            max_det=10,
             conf=self.t.yolo_confidence,
             verbose=False,
         )
