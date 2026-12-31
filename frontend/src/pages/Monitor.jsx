@@ -21,9 +21,11 @@ import { MonitorSocket } from '../services/monitorSocket';
 
 export default function Monitor() {
   const [isMonitoring, setIsMonitoring] = useState(false);
+  const [isStarting, setIsStarting] = useState(false);
   const [sessionId, setSessionId] = useState(null);
   const [wsState, setWsState] = useState('disconnected');
   const [runtimeStatus, setRuntimeStatus] = useState(null);
+  const [statusError, setStatusError] = useState('');
   const [telemetry, setTelemetry] = useState(null);
   const [riskHistory, setRiskHistory] = useState([]);
   const [activeAlert, setActiveAlert] = useState(null);
@@ -38,37 +40,124 @@ export default function Monitor() {
   const [profileSavedMsg, setProfileSavedMsg] = useState('');
 
   const socketRef = useRef(null);
+  const activeSessionRef = useRef(null);
+  const startingRef = useRef(false);
+
+  const loadRuntimeStatus = useCallback(async () => {
+    setStatusError('');
+    try {
+      const status = await api.monitorStatus();
+      setRuntimeStatus(status);
+    } catch (err) {
+      console.error('[Monitor] Failed to fetch /api/monitor/status:', err);
+      setStatusError(err.message || 'Unable to reach backend detection engine status.');
+    }
+  }, []);
 
   useEffect(() => {
-    api.monitorStatus().then(setRuntimeStatus).catch(() => {});
-    api.getProfile().then(setProfile).catch(() => {});
+    loadRuntimeStatus();
+    api.getProfile().then(setProfile).catch((err) => {
+      console.error('[Monitor] Failed to fetch driver profile:', err);
+      if (String(err?.message || '').toLowerCase().includes('session expired')) {
+        setErrorMsg(err.message);
+      }
+    });
     return () => {
       socketRef.current?.disconnect();
+      socketRef.current = null;
     };
+  }, [loadRuntimeStatus]);
+
+  const cleanupMonitoring = useCallback(async (sid) => {
+    socketRef.current?.disconnect();
+    socketRef.current = null;
+    setIsMonitoring(false);
+    setWsState('disconnected');
+    const idToEnd = sid ?? activeSessionRef.current;
+    activeSessionRef.current = null;
+    setSessionId(null);
+    if (idToEnd) {
+      try {
+        await api.endSession(idToEnd);
+      } catch (err) {
+        console.warn('[Monitor] Could not end session cleanly:', err?.message);
+      }
+    }
   }, []);
 
   const handleStart = async () => {
+    if (startingRef.current || isMonitoring) return;
+    startingRef.current = true;
+    setIsStarting(true);
     setErrorMsg('');
     setCameraError('');
+    setStatusError('');
+
+    const token = getToken();
+    if (!token) {
+      setErrorMsg('Session expired. Please sign out and sign in again before starting monitoring.');
+      startingRef.current = false;
+      setIsStarting(false);
+      return;
+    }
+
+    let createdSessionId = null;
     try {
+      console.info('[Monitor] Starting monitoring session...');
       const sess = await api.startSession('Primary Webcam');
+      if (!sess?.id) {
+        throw new Error('Backend did not return a valid monitoring session ID.');
+      }
+      createdSessionId = sess.id;
+      activeSessionRef.current = sess.id;
       setSessionId(sess.id);
       setRiskHistory([]);
       setRecentSessionAlerts([]);
       setActiveAlert(null);
+      setTelemetry(null);
+      setWsState('connecting');
+      console.info('[Monitor] Created session #' + sess.id + ', opening WebSocket...');
+
+      // Ensure no stale socket remains open
+      socketRef.current?.disconnect();
 
       const socket = new MonitorSocket({
-        token: getToken(),
+        token,
         sessionId: sess.id,
-        onOpen: () => setWsState('connected'),
-        onClose: () => setWsState('disconnected'),
-        onError: () => setWsState('error'),
+        onOpen: () => {
+          setWsState('connected');
+          setErrorMsg('');
+        },
+        onReconnecting: (attempt, max) => {
+          setWsState('connecting');
+          setErrorMsg(`WebSocket disconnected. Reconnecting (${attempt}/${max})...`);
+        },
+        onClose: (event) => {
+          if (event?.unexpected) {
+            setWsState('error');
+            if (event.code === 4401) {
+              setErrorMsg('WebSocket authentication failed (expired token). Please sign in again.');
+            } else if (!event.hadError) {
+              setErrorMsg(`WebSocket closed unexpectedly (code ${event.code}). Check backend status and retry.`);
+            }
+          } else {
+            setWsState('disconnected');
+          }
+        },
+        onError: () => {
+          setWsState('error');
+          setErrorMsg(
+            'WebSocket connection failed. Verify the backend server is awake and reachable via HTTPS/WSS.'
+          );
+        },
         onMessage: (msg) => {
           if (msg.type === 'ready') {
+            console.info('[Monitor] Backend engines ready:', msg.engines);
             setRuntimeStatus((prev) => ({ ...(prev || {}), engines: msg.engines }));
             return;
           }
           if (msg.type === 'error') {
+            console.error('[Monitor] Backend frame error:', msg.detail);
             setErrorMsg(msg.detail || 'Frame analysis error.');
             return;
           }
@@ -96,28 +185,39 @@ export default function Monitor() {
           }
         },
       });
-      socket.connect();
       socketRef.current = socket;
+      socket.connect();
       setIsMonitoring(true);
     } catch (err) {
+      console.error('[Monitor] Failed to start monitoring:', err);
       setErrorMsg(err.message || 'Could not start monitoring session.');
+      await cleanupMonitoring(createdSessionId);
+    } finally {
+      startingRef.current = false;
+      setIsStarting(false);
     }
   };
 
   const handleStop = async () => {
-    setIsMonitoring(false);
-    socketRef.current?.disconnect();
-    socketRef.current = null;
-    setWsState('disconnected');
-    if (sessionId) {
-      try {
-        await api.endSession(sessionId);
-      } catch {
-        // Ignore end error on cleanup
-      }
-      setSessionId(null);
-    }
+    console.info('[Monitor] Stopping monitoring session...');
+    await cleanupMonitoring(activeSessionRef.current);
   };
+
+  const handleCameraError = useCallback((msg) => {
+    setCameraError(msg);
+    if (msg && activeSessionRef.current) {
+      setErrorMsg(msg);
+      // Release session & socket cleanly if webcam fails after startup
+      socketRef.current?.disconnect();
+      socketRef.current = null;
+      setWsState('disconnected');
+      const sid = activeSessionRef.current;
+      activeSessionRef.current = null;
+      setSessionId(null);
+      setIsMonitoring(false);
+      api.endSession(sid).catch(() => {});
+    }
+  }, []);
 
   const handleReset = () => {
     socketRef.current?.sendReset();
@@ -159,7 +259,7 @@ export default function Monitor() {
   const drowsy = telemetry?.drowsiness;
   const alcohol = telemetry?.alcohol;
   const distress = telemetry?.distress;
-  const engines = telemetry?.engines || {
+  const engines = telemetry?.engines || runtimeStatus?.engines || {
     drowsiness: runtimeStatus?.drowsiness_engine,
     alcohol: runtimeStatus?.yolo_status,
     distress: runtimeStatus?.distress_engine,
@@ -205,9 +305,9 @@ export default function Monitor() {
           )}
 
           {!isMonitoring ? (
-            <button type="button" onClick={handleStart} className="btn-primary">
+            <button type="button" onClick={handleStart} disabled={isStarting} className="btn-primary">
               <Play className="h-4 w-4" />
-              <span>Start Monitoring</span>
+              <span>{isStarting ? 'Starting...' : 'Start Monitoring'}</span>
             </button>
           ) : (
             <button type="button" onClick={handleStop} className="btn-danger">
@@ -218,9 +318,14 @@ export default function Monitor() {
         </div>
       </div>
 
-      {errorMsg && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-950/50 px-4 py-2.5 text-sm text-rose-200">
-          {errorMsg}
+      {(errorMsg || statusError) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-950/50 px-4 py-2.5 text-sm text-rose-200">
+          <span>{errorMsg || statusError}</span>
+          {statusError && !runtimeStatus && (
+            <button type="button" onClick={loadRuntimeStatus} className="btn-secondary !px-3 !py-1 text-xs">
+              Retry Status
+            </button>
+          )}
         </div>
       )}
 
@@ -267,7 +372,7 @@ export default function Monitor() {
             canCapture={canCaptureFrame}
             onFrameCapture={handleFrameCapture}
             cameraError={cameraError}
-            onCameraError={setCameraError}
+            onCameraError={handleCameraError}
           />
 
           <div className="card p-5">

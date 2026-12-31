@@ -40,20 +40,32 @@ async function request(path, options = {}) {
     headers['Content-Type'] = 'application/json';
   }
 
+  const controller = new AbortController();
+  const timeoutMs = options.timeoutMs ?? 60000;
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
   let response;
   try {
     response = await fetch(`${API_BASE}${path}`, {
       ...options,
+      signal: controller.signal,
       headers,
       body:
         options.body instanceof FormData || options.body === undefined
           ? options.body
           : JSON.stringify(options.body),
     });
-  } catch {
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error(
+        'Backend API timed out. On Render free tier the server may still be waking up—please wait a few seconds and try again.'
+      );
+    }
     throw new Error(
       'Cannot reach the backend API server. Please try again shortly or verify the server is running.'
     );
+  } finally {
+    clearTimeout(timeoutId);
   }
 
   const isAuthEndpoint = path === '/api/auth/login' || path === '/api/auth/register';

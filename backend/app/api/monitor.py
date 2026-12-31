@@ -21,22 +21,33 @@ router = APIRouter(prefix="/api/monitor", tags=["monitor"])
 
 # In-memory per-user REST pipeline cache (for HTTP frame analysis)
 _rest_pipelines: Dict[int, MonitoringPipeline] = {}
+_cached_pkg_probe: Optional[Dict[str, bool]] = None
 
 
 def _probe_runtime_capabilities() -> dict:
-    try:
-        import mediapipe as mp  # type: ignore
+    global _cached_pkg_probe
+    if _cached_pkg_probe is None:
+        try:
+            import mediapipe as mp  # type: ignore
 
-        mp_available = hasattr(mp, "solutions") and hasattr(mp.solutions, "face_mesh")
-    except Exception:
-        mp_available = False
+            mp_available = hasattr(mp, "solutions") and hasattr(mp.solutions, "face_mesh")
+        except Exception:
+            mp_available = False
 
-    try:
-        import ultralytics  # noqa: F401, type: ignore
+        try:
+            import ultralytics  # noqa: F401, type: ignore
 
-        ultralytics_available = True
-    except Exception:
-        ultralytics_available = False
+            ultralytics_available = True
+        except Exception:
+            ultralytics_available = False
+
+        _cached_pkg_probe = {
+            "mp_available": mp_available,
+            "ultralytics_available": ultralytics_available,
+        }
+
+    mp_available = _cached_pkg_probe["mp_available"]
+    ultralytics_available = _cached_pkg_probe["ultralytics_available"]
 
     custom_w = settings.yolo_alcohol_weights.exists()
     coco_w = settings.yolo_fallback_weights.exists()

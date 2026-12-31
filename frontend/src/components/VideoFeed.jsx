@@ -9,6 +9,26 @@ const BOX_COLORS = {
   warning: '#eab308',
 };
 
+function formatCameraError(err) {
+  const name = err?.name || '';
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return 'Camera permission was denied by the browser or operating system. Allow camera access and try again.';
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return 'No webcam was found on this device. Connect a camera and try again.';
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return 'Camera is currently in use by another application or browser tab. Close it and try again.';
+  }
+  if (name === 'OverconstrainedError') {
+    return 'Camera does not support the requested video settings.';
+  }
+  if (name === 'SecurityError') {
+    return 'Camera access requires a secure HTTPS or localhost connection.';
+  }
+  return err?.message || 'Unable to access webcam. Please check camera permissions and device availability.';
+}
+
 export default function VideoFeed({
   isMonitoring,
   telemetry,
@@ -17,6 +37,7 @@ export default function VideoFeed({
   captureIntervalMs = 220,
   cameraError,
   onCameraError,
+  onCameraReady,
 }) {
   const videoRef = useRef(null);
   const overlayRef = useRef(null);
@@ -28,7 +49,33 @@ export default function VideoFeed({
   useEffect(() => {
     let active = true;
 
+    function stopCamera() {
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => {
+          try {
+            t.stop();
+          } catch {
+            // Ignore track stop errors
+          }
+        });
+        streamRef.current = null;
+      }
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
+      setCameraReady(false);
+    }
+
     async function startCamera() {
+      stopCamera();
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+        const msg = 'This browser does not support webcam access (getUserMedia unavailable).';
+        console.error('[VideoFeed]', msg);
+        onCameraError?.(msg);
+        return;
+      }
+
+      console.info('[VideoFeed] Requesting webcam access via getUserMedia...');
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
           video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
@@ -39,29 +86,49 @@ export default function VideoFeed({
           return;
         }
         streamRef.current = stream;
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          await videoRef.current.play();
+        const video = videoRef.current;
+        if (!video) {
+          stream.getTracks().forEach((t) => t.stop());
+          streamRef.current = null;
+          return;
         }
+        video.srcObject = stream;
+        await video.play();
+        if (!active) {
+          stopCamera();
+          return;
+        }
+
+        // Wait briefly for valid frame dimensions if metadata isn't populated immediately
+        if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+          await new Promise((resolve) => {
+            const done = () => {
+              video.removeEventListener('loadeddata', done);
+              resolve();
+            };
+            video.addEventListener('loadeddata', done, { once: true });
+            setTimeout(done, 1500);
+          });
+        }
+        if (!active) {
+          stopCamera();
+          return;
+        }
+        console.info('[VideoFeed] Camera ready:', {
+          readyState: video.readyState,
+          width: video.videoWidth,
+          height: video.videoHeight,
+        });
         setCameraReady(true);
         onCameraError?.('');
+        onCameraReady?.({ width: video.videoWidth, height: video.videoHeight });
       } catch (err) {
-        setCameraReady(false);
-        onCameraError?.(
-          err?.message || 'Unable to access webcam. Please allow camera permission in your browser.'
-        );
+        if (!active) return;
+        const msg = formatCameraError(err);
+        console.error('[VideoFeed] Webcam error:', err?.name, err?.message);
+        stopCamera();
+        onCameraError?.(msg);
       }
-    }
-
-    function stopCamera() {
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((t) => t.stop());
-        streamRef.current = null;
-      }
-      if (videoRef.current) {
-        videoRef.current.srcObject = null;
-      }
-      setCameraReady(false);
     }
 
     if (isMonitoring) {
@@ -74,7 +141,7 @@ export default function VideoFeed({
       active = false;
       stopCamera();
     };
-  }, [isMonitoring, onCameraError]);
+  }, [isMonitoring, onCameraError, onCameraReady]);
 
   // Periodically capture JPEG frames and send upward
   useEffect(() => {
@@ -84,8 +151,9 @@ export default function VideoFeed({
       const video = videoRef.current;
       const canvas = captureCanvasRef.current;
       if (!video || !canvas || video.readyState < 2) return;
-      const w = video.videoWidth || 640;
-      const h = video.videoHeight || 480;
+      const w = video.videoWidth;
+      const h = video.videoHeight;
+      if (!w || !h) return;
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
