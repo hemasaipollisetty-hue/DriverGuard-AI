@@ -31,15 +31,18 @@ MOUTH_IDX = [78, 308, 13, 14, 82, 87, 312, 317]
 # Head pose 2D landmark indices: nose tip, chin, left eye corner, right eye corner, left mouth, right mouth
 POSE_IDX = [1, 152, 33, 263, 61, 291]
 
-# Canonical 3D face model points (in mm, approximate human proportions)
+# Canonical 3D face model points (in mm) in OpenCV's RIGHT-HANDED camera frame:
+#   +X = image right, +Y = image down, +Z = forward (away from camera)
+# Earlier versions used Y-up/Z-back, forcing solvePnP into a 180° X-axis flip
+# that produced ±180° raw pitch (clamped to -90.0° while sitting upright).
 MODEL_3D_POINTS = np.array(
     [
         (0.0, 0.0, 0.0),          # Nose tip
-        (0.0, -63.6, -12.5),      # Chin
-        (-43.3, 32.7, -26.0),     # Left eye left corner
-        (43.3, 32.7, -26.0),      # Right eye right corner
-        (-28.9, -28.9, -24.1),    # Left mouth corner
-        (28.9, -28.9, -24.1),     # Right mouth corner
+        (0.0, 63.6, 12.5),        # Chin (below nose = +Y, slightly back = +Z)
+        (-43.3, -32.7, 26.0),     # Image-left eye outer corner (landmark 33)
+        (43.3, -32.7, 26.0),      # Image-right eye outer corner (landmark 263)
+        (-28.9, 28.9, 24.1),      # Image-left mouth corner (landmark 61)
+        (28.9, 28.9, 24.1),       # Image-right mouth corner (landmark 291)
     ],
     dtype=np.float64,
 )
@@ -77,9 +80,20 @@ def estimate_head_pose(
     frame_width: int,
     frame_height: int,
 ) -> Optional[Tuple[float, float, float]]:
-    """Estimate (pitch, yaw, roll) in degrees using cv2.solvePnP."""
-    if image_points_2d.shape != (6, 2):
+    """Estimate (pitch, yaw, roll) in degrees using cv2.solvePnP.
+
+    Sign convention (OpenCV right-handed camera coordinates):
+      - Upright facing camera: pitch ≈ 0°, yaw ≈ 0°, roll ≈ 0°
+      - Nodding head DOWN:     pitch < 0°
+      - Tilting head UP:       pitch > 0°
+      - Head yaw left/right:   negative / positive degrees
+      - Head tilt roll:        degrees around Z axis
+    """
+    if image_points_2d.shape != (6, 2) or not np.all(np.isfinite(image_points_2d)):
         return None
+    if frame_width <= 0 or frame_height <= 0:
+        return None
+
     focal_length = float(frame_width)
     center = (frame_width / 2.0, frame_height / 2.0)
     camera_matrix = np.array(
@@ -88,14 +102,26 @@ def estimate_head_pose(
     )
     dist_coeffs = np.zeros((4, 1), dtype=np.float64)
 
-    success, rotation_vector, _ = cv2.solvePnP(
+    # Seed extrinsic guess upright & in front of camera to prevent 180° flip solutions
+    rvec_init = np.zeros((3, 1), dtype=np.float64)
+    tvec_init = np.array([[0.0], [0.0], [max(250.0, float(frame_width) * 0.8)]], dtype=np.float64)
+
+    success, rotation_vector, translation_vector = cv2.solvePnP(
         MODEL_3D_POINTS,
         image_points_2d.astype(np.float64),
         camera_matrix,
         dist_coeffs,
+        rvec=rvec_init,
+        tvec=tvec_init,
+        useExtrinsicGuess=True,
         flags=cv2.SOLVEPNP_ITERATIVE,
     )
     if not success:
+        return None
+    if not (np.all(np.isfinite(rotation_vector)) and np.all(np.isfinite(translation_vector))):
+        return None
+    # Reject degenerate behind-camera solutions
+    if float(translation_vector[2, 0]) <= 0.0:
         return None
 
     rmat, _ = cv2.Rodrigues(rotation_vector)
@@ -110,7 +136,17 @@ def estimate_head_pose(
         yaw = math.degrees(math.atan2(-rmat[2, 0], sy))
         roll = 0.0
 
-    # Clamp extreme numerical flips
+    if not (math.isfinite(pitch) and math.isfinite(yaw) and math.isfinite(roll)):
+        return None
+
+    # Reject inverted/flipped solutions (chin below nose & eyes above nose cannot have |pitch| > 85°)
+    nose_y = float(image_points_2d[0, 1])
+    chin_y = float(image_points_2d[1, 1])
+    eyes_y = (float(image_points_2d[2, 1]) + float(image_points_2d[3, 1])) / 2.0
+    if chin_y > nose_y > eyes_y and abs(pitch) > 85.0:
+        return None
+
+    # Clamp extreme numerical angles safely
     return (
         max(-90.0, min(90.0, pitch)),
         max(-90.0, min(90.0, yaw)),
@@ -141,12 +177,36 @@ class DrowsinessDetector:
         # Temporal state
         self._eye_closed_since: Optional[float] = None
         self._yawn_since: Optional[float] = None
+        self._nod_since: Optional[float] = None
         self._prev_eyes_closed: bool = False
+        self._last_frame_ts: Optional[float] = None
         self._blink_timestamps: Deque[float] = deque()
+        self._prolonged_closure_timestamps: Deque[float] = deque()
+        self._current_closure_counted: bool = False
         self._closure_history: Deque[Tuple[float, bool]] = deque()
         self._total_blinks: int = 0
         self._baseline_face_y: Optional[float] = None
         self._consecutive_eye_misses: int = 0
+
+        # Temporal smoothing (EMA) state
+        self._smooth_ear: Optional[float] = None
+        self._smooth_mar: Optional[float] = None
+        self._smooth_pitch: Optional[float] = None
+        self._smooth_yaw: Optional[float] = None
+        self._smooth_roll: Optional[float] = None
+
+        # Neutral upright head-pose calibration (collected at monitoring start)
+        self._calibration_samples: List[Tuple[float, float, float]] = []
+        self._pose_offset: Optional[Tuple[float, float, float]] = None
+        self._calibration_max_samples: int = 8
+        self._calibration_min_samples: int = 3
+
+        # Reliability & temporal gating constants
+        self._max_frame_gap_sec: float = 1.5
+        self._nod_consecutive_sec: float = 1.0
+        self._min_reliable_brightness: float = 25.0
+        self._min_perclos_window_sec: float = 8.0
+        self._min_blink_window_sec: float = 20.0
 
     def _init_mediapipe(self) -> None:
         try:
@@ -174,12 +234,118 @@ class DrowsinessDetector:
     def reset(self) -> None:
         self._eye_closed_since = None
         self._yawn_since = None
+        self._nod_since = None
         self._prev_eyes_closed = False
+        self._last_frame_ts = None
         self._blink_timestamps.clear()
+        self._prolonged_closure_timestamps.clear()
+        self._current_closure_counted = False
         self._closure_history.clear()
         self._total_blinks = 0
         self._baseline_face_y = None
         self._consecutive_eye_misses = 0
+        self._smooth_ear = None
+        self._smooth_mar = None
+        self._smooth_pitch = None
+        self._smooth_yaw = None
+        self._smooth_roll = None
+        self._calibration_samples.clear()
+        self._pose_offset = None
+
+    def _clear_active_streaks(self) -> None:
+        """Reset transient closure/yawn/nod timers when tracking is interrupted."""
+        self._eye_closed_since = None
+        self._yawn_since = None
+        self._nod_since = None
+        self._prev_eyes_closed = False
+        self._current_closure_counted = False
+        self._last_frame_ts = None
+
+    @staticmethod
+    def _ema(prev: Optional[float], value: float, alpha: float) -> float:
+        if prev is None:
+            return value
+        return alpha * value + (1.0 - alpha) * prev
+
+    def _calibrate_and_smooth_pose(
+        self,
+        raw_pose: Optional[Tuple[float, float, float]],
+        *,
+        eyes_closed: bool,
+    ) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+        if raw_pose is None:
+            return None, None, None
+        raw_pitch, raw_yaw, raw_roll = raw_pose
+
+        just_calibrated = False
+        # Collect initial natural upright position as neutral reference while eyes are open
+        if (
+            not eyes_closed
+            and len(self._calibration_samples) < self._calibration_max_samples
+            and abs(raw_pitch) <= 28.0
+            and abs(raw_yaw) <= 25.0
+            and abs(raw_roll) <= 25.0
+        ):
+            was_calibrated = self._pose_offset is not None
+            self._calibration_samples.append((raw_pitch, raw_yaw, raw_roll))
+            if len(self._calibration_samples) >= self._calibration_min_samples:
+                arr = np.asarray(self._calibration_samples, dtype=np.float64)
+                med = np.median(arr, axis=0)
+                self._pose_offset = (float(med[0]), float(med[1]), float(med[2]))
+                just_calibrated = not was_calibrated
+
+        if self._pose_offset is not None:
+            cal_pitch = max(-90.0, min(90.0, raw_pitch - self._pose_offset[0]))
+            cal_yaw = max(-90.0, min(90.0, raw_yaw - self._pose_offset[1]))
+            cal_roll = max(-90.0, min(90.0, raw_roll - self._pose_offset[2]))
+        else:
+            cal_pitch, cal_yaw, cal_roll = raw_pitch, raw_yaw, raw_roll
+
+        # Smooth calibrated pose to suppress single-frame landmark jitter;
+        # snap cleanly on the frame initial calibration locks in.
+        if just_calibrated:
+            self._smooth_pitch = cal_pitch
+            self._smooth_yaw = cal_yaw
+            self._smooth_roll = cal_roll
+        else:
+            self._smooth_pitch = self._ema(self._smooth_pitch, cal_pitch, alpha=0.35)
+            self._smooth_yaw = self._ema(self._smooth_yaw, cal_yaw, alpha=0.35)
+            self._smooth_roll = self._ema(self._smooth_roll, cal_roll, alpha=0.35)
+        return self._smooth_pitch, self._smooth_yaw, self._smooth_roll
+
+    def _landmarks_reliable(
+        self,
+        left_eye: Sequence[Tuple[float, float]],
+        right_eye: Sequence[Tuple[float, float]],
+        mouth: Sequence[Tuple[float, float]],
+        face_box: Tuple[int, int, int, int],
+        frame_width: int,
+        frame_height: int,
+        brightness: float,
+    ) -> Tuple[bool, str]:
+        if brightness < self._min_reliable_brightness:
+            return False, "Lighting too dark for reliable eye/landmark tracking"
+        x1, y1, x2, y2 = face_box
+        if (x2 - x1) < 48 or (y2 - y1) < 48:
+            return False, "Face too small or far from camera for reliable tracking"
+
+        # Verify eye and mouth horizontal spans are non-degenerate
+        left_eye_w = float(np.linalg.norm(np.asarray(left_eye[0]) - np.asarray(left_eye[3])))
+        right_eye_w = float(np.linalg.norm(np.asarray(right_eye[0]) - np.asarray(right_eye[3])))
+        mouth_w = float(np.linalg.norm(np.asarray(mouth[0]) - np.asarray(mouth[1])))
+        if left_eye_w < 6.0 or right_eye_w < 6.0 or mouth_w < 10.0:
+            return False, "Eye or mouth landmarks unreliable"
+
+        # Ensure key eye/mouth points lie reasonably within frame bounds
+        margin_x = frame_width * 0.05
+        margin_y = frame_height * 0.05
+        for px, py in (*left_eye, *right_eye, *mouth):
+            if not (math.isfinite(px) and math.isfinite(py)):
+                return False, "Invalid landmark coordinates"
+            if px < -margin_x or px > frame_width + margin_x or py < -margin_y or py > frame_height + margin_y:
+                return False, "Face partially outside camera frame"
+
+        return True, ""
 
     def close(self) -> None:
         if self._face_mesh is not None:
@@ -192,37 +358,66 @@ class DrowsinessDetector:
     def _update_temporal_metrics(
         self, timestamp: float, eyes_closed: bool, yawning: bool
     ) -> Tuple[float, float, float, float]:
+        # Reset active closure/yawn timers if timestamps jump backwards or stall past max gap
+        if self._last_frame_ts is not None:
+            gap = timestamp - self._last_frame_ts
+            if gap < 0.0 or gap > self._max_frame_gap_sec:
+                self._eye_closed_since = None
+                self._yawn_since = None
+                self._nod_since = None
+                self._prev_eyes_closed = False
+                self._current_closure_counted = False
+        self._last_frame_ts = timestamp
+
         # Track continuous eye closure
         if eyes_closed:
             if self._eye_closed_since is None:
                 self._eye_closed_since = timestamp
+                self._current_closure_counted = False
             eye_closed_dur = max(0.0, timestamp - self._eye_closed_since)
+            if eye_closed_dur >= self.t.ear_consecutive_sec and not self._current_closure_counted:
+                self._prolonged_closure_timestamps.append(timestamp)
+                self._current_closure_counted = True
         else:
-            # Count completed blink if eyes reopened after a short closure (50ms..800ms)
+            # Count completed blink if eyes reopened after a normal short closure (50ms..850ms)
             if self._prev_eyes_closed and self._eye_closed_since is not None:
                 dur = timestamp - self._eye_closed_since
                 if 0.05 <= dur <= 0.85:
                     self._total_blinks += 1
                     self._blink_timestamps.append(timestamp)
             self._eye_closed_since = None
+            self._current_closure_counted = False
             eye_closed_dur = 0.0
 
         self._prev_eyes_closed = eyes_closed
 
-        # Rolling 60s blink window
+        # Rolling 60s window cleanup
         cutoff = timestamp - self.t.perclos_window_sec
         while self._blink_timestamps and self._blink_timestamps[0] < cutoff:
             self._blink_timestamps.popleft()
+        while self._prolonged_closure_timestamps and self._prolonged_closure_timestamps[0] < cutoff:
+            self._prolonged_closure_timestamps.popleft()
 
         self._closure_history.append((timestamp, eyes_closed))
         while self._closure_history and self._closure_history[0][0] < cutoff:
             self._closure_history.popleft()
 
-        if self._closure_history:
+        # True TIME-WEIGHTED PERCLOS: closed-eye duration / total observed duration
+        if len(self._closure_history) >= 2:
+            closed_time = 0.0
+            total_time = 0.0
+            prev_ts, prev_closed = self._closure_history[0]
+            for cur_ts, cur_closed in list(self._closure_history)[1:]:
+                dt = cur_ts - prev_ts
+                if 0.0 < dt <= self._max_frame_gap_sec:
+                    total_time += dt
+                    if prev_closed:
+                        closed_time += dt
+                prev_ts, prev_closed = cur_ts, cur_closed
+            perclos = (closed_time / total_time) if total_time > 0.0 else 0.0
             span = max(1.0, timestamp - self._closure_history[0][0])
             window_minutes = min(60.0, max(10.0, span)) / 60.0
             blink_rate = len(self._blink_timestamps) / window_minutes
-            perclos = sum(1 for _, c in self._closure_history if c) / len(self._closure_history)
         else:
             blink_rate = 0.0
             perclos = 0.0
@@ -238,6 +433,11 @@ class DrowsinessDetector:
 
         return eye_closed_dur, yawn_dur, blink_rate, perclos
 
+    def _window_observed_span(self) -> float:
+        if len(self._closure_history) < 2:
+            return 0.0
+        return max(0.0, self._closure_history[-1][0] - self._closure_history[0][0])
+
     def _score_metrics(
         self,
         eye_closed_dur: float,
@@ -247,6 +447,9 @@ class DrowsinessDetector:
         head_pitch: Optional[float],
         head_yaw: Optional[float],
         brightness: float,
+        *,
+        timestamp: Optional[float] = None,
+        nod_dur: Optional[float] = None,
     ) -> Tuple[float, str, List[str]]:
         score = 0.0
         reasons: List[str] = []
@@ -254,31 +457,43 @@ class DrowsinessDetector:
         if brightness < 45.0:
             reasons.append("Low cabin lighting detected; accuracy may degrade.")
 
-        # Prolonged eye closure (highest weight)
+        # Eye closure classification: normal blink -> brief closure -> prolonged -> severe
         if eye_closed_dur >= self.t.ear_severe_sec:
-            score += 60.0
+            score += 62.0
             reasons.append(f"Prolonged eye closure ({eye_closed_dur:.1f}s)")
         elif eye_closed_dur >= self.t.ear_consecutive_sec:
             ratio = (eye_closed_dur - self.t.ear_consecutive_sec) / max(
                 0.1, self.t.ear_severe_sec - self.t.ear_consecutive_sec
             )
-            score += 35.0 + 20.0 * min(1.0, ratio)
+            score += 38.0 + 18.0 * min(1.0, ratio)
             reasons.append(f"Extended eye closure ({eye_closed_dur:.1f}s)")
-        elif eye_closed_dur >= 0.45:
-            score += 12.0
+        elif eye_closed_dur >= 0.85:
+            score += 10.0
+            reasons.append(f"Brief eye closure ({eye_closed_dur:.1f}s)")
 
-        # PERCLOS contribution
-        if perclos >= self.t.perclos_warning_ratio and len(self._closure_history) >= 12:
+        # Repeated prolonged eye closures within the rolling 60s window
+        repeated_count = len(self._prolonged_closure_timestamps)
+        if repeated_count >= 2:
+            score += min(20.0, 10.0 + (repeated_count - 2) * 5.0)
+            reasons.append(f"Repeated prolonged eye closures ({repeated_count} in 60s)")
+
+        # PERCLOS contribution (only after sufficient observed time so startup blinks don't skew)
+        window_span = self._window_observed_span()
+        if (
+            perclos >= self.t.perclos_warning_ratio
+            and len(self._closure_history) >= 12
+            and window_span >= self._min_perclos_window_sec
+        ):
             score += min(25.0, (perclos - self.t.perclos_warning_ratio) * 60.0 + 10.0)
-            reasons.append(f"Elevated PERCLOS ({perclos * 100:.0f}% eyes closed)")
+            reasons.append(f"Elevated PERCLOS ({perclos * 100:.0f}% time eyes closed)")
 
         # Yawning
         if yawn_dur >= self.t.yawn_consecutive_sec:
             score += 22.0
             reasons.append(f"Yawning detected ({yawn_dur:.1f}s)")
 
-        # Abnormal blink frequency (only after collecting >= 20 samples)
-        if len(self._closure_history) >= 20:
+        # Abnormal blink frequency (only after collecting at least 20s of history)
+        if len(self._closure_history) >= 20 and window_span >= self._min_blink_window_sec:
             if blink_rate < self.t.blink_low_rate_per_min:
                 score += 10.0
                 reasons.append(f"Low blink rate ({blink_rate:.1f}/min — staring/microsleep cue)")
@@ -286,10 +501,21 @@ class DrowsinessDetector:
                 score += 12.0
                 reasons.append(f"High blink rate ({blink_rate:.1f}/min — eye fatigue cue)")
 
-        # Head pose nodding / turning
-        if head_pitch is not None and head_pitch <= self.t.head_nod_pitch_deg:
+        # Sustained downward head nod (ignore brief glances down)
+        is_nodding = head_pitch is not None and head_pitch <= self.t.head_nod_pitch_deg
+        if nod_dur is None and timestamp is not None:
+            if is_nodding:
+                if self._nod_since is None:
+                    self._nod_since = timestamp
+                nod_dur = max(0.0, timestamp - self._nod_since)
+            else:
+                self._nod_since = None
+                nod_dur = 0.0
+        effective_nod_dur = nod_dur if nod_dur is not None else (self._nod_consecutive_sec if is_nodding else 0.0)
+        if is_nodding and effective_nod_dur >= self._nod_consecutive_sec:
             score += 22.0
-            reasons.append(f"Downward head nod ({head_pitch:.1f}° pitch)")
+            reasons.append(f"Sustained downward head nod ({head_pitch:.1f}° pitch, {effective_nod_dur:.1f}s)")
+
         if head_yaw is not None and abs(head_yaw) >= self.t.head_turn_yaw_deg:
             score += 12.0
             reasons.append(f"Head turned off-road ({head_yaw:.1f}° yaw)")
@@ -319,6 +545,7 @@ class DrowsinessDetector:
         results = self._face_mesh.process(rgb)
 
         if not results.multi_face_landmarks:
+            self._clear_active_streaks()
             return DrowsinessResult(
                 score=0.0,
                 status="no_face",
@@ -352,29 +579,77 @@ class DrowsinessDetector:
         right_eye = [pt(i) for i in RIGHT_EYE_IDX]
         mouth = [pt(i) for i in MOUTH_IDX]
 
-        left_ear = compute_ear(left_eye)
-        right_ear = compute_ear(right_eye)
-        ear = (left_ear + right_ear) / 2.0
-        mar = compute_mar(mouth)
-
-        pose_pts = np.array([pt(i) for i in POSE_IDX], dtype=np.float64)
-        pose = estimate_head_pose(pose_pts, w, h)
-        head_pitch, head_yaw, head_roll = pose if pose is not None else (None, None, None)
-
         xs = [p.x * w for p in lm]
         ys = [p.y * h for p in lm]
         x1, y1 = max(0, int(min(xs))), max(0, int(min(ys)))
         x2, y2 = min(w, int(max(xs))), min(h, int(max(ys)))
-
-        eyes_closed = ear < self.t.ear_closed_threshold
-        yawning = mar > self.t.mar_yawn_threshold
-        eye_closed_dur, yawn_dur, blink_rate, perclos = self._update_temporal_metrics(timestamp, eyes_closed, yawning)
-        score, status, reasons = self._score_metrics(
-            eye_closed_dur, yawn_dur, blink_rate, perclos, head_pitch, head_yaw, brightness
-        )
+        face_box = (x1, y1, x2, y2)
 
         boxes = [BoundingBox(label="Driver Face", confidence=0.95, x1=x1, y1=y1, x2=x2, y2=y2, category="face")]
         landmarks_preview = [[int(x), int(y)] for x, y in (left_eye + right_eye + mouth)]
+
+        reliable, reliability_reason = self._landmarks_reliable(
+            left_eye, right_eye, mouth, face_box, w, h, brightness
+        )
+        if not reliable:
+            self._clear_active_streaks()
+            return DrowsinessResult(
+                score=0.0,
+                status="alert",
+                engine=self._engine_name,
+                face_detected=True,
+                ear=None,
+                left_ear=None,
+                right_ear=None,
+                mar=None,
+                eyes_closed=False,
+                eye_closure_duration_sec=0.0,
+                yawning=False,
+                yawn_duration_sec=0.0,
+                blink_count=self._total_blinks,
+                blink_rate_per_min=0.0,
+                perclos=0.0,
+                head_pitch=None,
+                head_yaw=None,
+                head_roll=None,
+                face_box=face_box,
+                reasons=[reliability_reason],
+                boxes=boxes,
+                landmarks_preview=landmarks_preview,
+                brightness=brightness,
+            )
+
+        raw_left_ear = compute_ear(left_eye)
+        raw_right_ear = compute_ear(right_eye)
+        raw_ear = (raw_left_ear + raw_right_ear) / 2.0
+        raw_mar = compute_mar(mouth)
+
+        # Responsive EMA smoothing suppresses single-frame jitter without erasing real blinks
+        self._smooth_ear = self._ema(self._smooth_ear, raw_ear, alpha=0.70)
+        self._smooth_mar = self._ema(self._smooth_mar, raw_mar, alpha=0.55)
+        ear = self._smooth_ear
+        mar = self._smooth_mar
+        left_ear = raw_left_ear
+        right_ear = raw_right_ear
+
+        eyes_closed = ear < self.t.ear_closed_threshold
+        yawning = mar > self.t.mar_yawn_threshold
+
+        pose_pts = np.array([pt(i) for i in POSE_IDX], dtype=np.float64)
+        raw_pose = estimate_head_pose(pose_pts, w, h)
+        head_pitch, head_yaw, head_roll = self._calibrate_and_smooth_pose(raw_pose, eyes_closed=eyes_closed)
+
+        eye_closed_dur, yawn_dur, blink_rate, perclos = self._update_temporal_metrics(timestamp, eyes_closed, yawning)
+        score, status, reasons = self._score_metrics(
+            eye_closed_dur,
+            yawn_dur,
+            blink_rate,
+            perclos,
+            head_pitch,
+            head_yaw,
+            brightness,
+            timestamp=timestamp,
+        )
 
         return DrowsinessResult(
             score=score,
@@ -395,7 +670,7 @@ class DrowsinessDetector:
             head_pitch=head_pitch,
             head_yaw=head_yaw,
             head_roll=head_roll,
-            face_box=(x1, y1, x2, y2),
+            face_box=face_box,
             reasons=reasons,
             boxes=boxes,
             landmarks_preview=landmarks_preview,
@@ -411,6 +686,7 @@ class DrowsinessDetector:
 
         faces = self._face_cascade.detectMultiScale(eq, scaleFactor=1.15, minNeighbors=5, minSize=(64, 64))
         if len(faces) == 0:
+            self._clear_active_streaks()
             return DrowsinessResult(
                 score=0.0,
                 status="no_face",
@@ -492,7 +768,7 @@ class DrowsinessDetector:
 
         eye_closed_dur, yawn_dur, blink_rate, perclos = self._update_temporal_metrics(timestamp, eyes_closed, yawning)
         score, status, reasons = self._score_metrics(
-            eye_closed_dur, yawn_dur, blink_rate, perclos, approx_pitch, approx_yaw, brightness
+            eye_closed_dur, yawn_dur, blink_rate, perclos, approx_pitch, approx_yaw, brightness, timestamp=timestamp
         )
         reasons.append("Running OpenCV fallback (install MediaPipe on Python 3.10–3.12 for 468-pt EAR/MAR/PnP).")
 

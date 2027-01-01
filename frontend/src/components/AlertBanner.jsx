@@ -1,49 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import { AlertOctagon, AlertTriangle, Info, Volume2, VolumeX, X } from 'lucide-react';
-
-function playTone(severity) {
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-
-    if (severity === 'critical') {
-      osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(880, ctx.currentTime);
-      osc.frequency.setValueAtTime(660, ctx.currentTime + 0.16);
-      osc.frequency.setValueAtTime(880, ctx.currentTime + 0.32);
-      gain.gain.setValueAtTime(0.14, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.55);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.55);
-    } else if (severity === 'high') {
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(720, ctx.currentTime);
-      osc.frequency.setValueAtTime(540, ctx.currentTime + 0.18);
-      gain.gain.setValueAtTime(0.12, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.42);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.42);
-    } else {
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(520, ctx.currentTime);
-      gain.gain.setValueAtTime(0.08, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.25);
-    }
-
-    setTimeout(() => {
-      ctx.close().catch(() => {});
-    }, 700);
-  } catch {
-    // Ignore autoplay blocks until user interacts
-  }
-}
+import { playAlertSound, stopAlertSound } from '../services/audioAlerts';
 
 const STYLES = {
   critical: {
@@ -66,21 +23,58 @@ const STYLES = {
   },
 };
 
-export default function AlertBanner({ alert, audioEnabled, onToggleAudio, onDismiss }) {
-  const lastPlayedRef = useRef(null);
+export default function AlertBanner({
+  alert,
+  audioEnabled,
+  audioBlocked,
+  onToggleAudio,
+  onEnableAudio,
+  onAudioBlocked,
+  onDismiss,
+}) {
+  const lastEventKeyRef = useRef(null);
 
   useEffect(() => {
-    if (!alert || !audioEnabled) return;
-    const key = `${alert.id || alert.category}-${alert.severity}-${alert.detected_at || alert.timestamp}`;
-    if (lastPlayedRef.current === key) return;
-    lastPlayedRef.current = key;
-    playTone(alert.severity);
-  }, [alert, audioEnabled]);
+    if (!audioEnabled) {
+      stopAlertSound();
+      return;
+    }
+    if (!alert) return;
+
+    const key = `${alert.id || alert.category}-${alert.severity}-${alert.detected_at || alert.timestamp || ''}`;
+    if (lastEventKeyRef.current === key) return;
+    lastEventKeyRef.current = key;
+
+    let cancelled = false;
+    playAlertSound(alert).then((result) => {
+      if (cancelled) return;
+      if (result.blocked) {
+        onAudioBlocked?.(true);
+      } else if (result.played) {
+        onAudioBlocked?.(false);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [alert, audioEnabled, onAudioBlocked]);
+
+  useEffect(() => {
+    return () => {
+      stopAlertSound();
+    };
+  }, []);
 
   if (!alert) return null;
 
   const style = STYLES[alert.severity] || STYLES.warning;
   const Icon = style.Icon;
+
+  const handleDismiss = () => {
+    stopAlertSound();
+    onDismiss?.();
+  };
 
   return (
     <div
@@ -107,6 +101,20 @@ export default function AlertBanner({ alert, audioEnabled, onToggleAudio, onDism
           {alert.disclaimer && (
             <p className="text-xs opacity-85">{alert.disclaimer}</p>
           )}
+          {audioEnabled && audioBlocked && (
+            <div className="pt-1 text-xs">
+              <span className="opacity-90">
+                Browser blocked audio playback.{' '}
+              </span>
+              <button
+                type="button"
+                onClick={onEnableAudio}
+                className="font-semibold underline underline-offset-2 hover:opacity-100"
+              >
+                Click here to enable warning sound
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -121,7 +129,7 @@ export default function AlertBanner({ alert, audioEnabled, onToggleAudio, onDism
         </button>
         <button
           type="button"
-          onClick={onDismiss}
+          onClick={handleDismiss}
           className="rounded-lg border border-white/20 bg-white/10 p-2 text-xs hover:bg-white/20"
           title="Dismiss alert banner"
         >

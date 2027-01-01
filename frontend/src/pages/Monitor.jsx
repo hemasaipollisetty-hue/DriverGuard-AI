@@ -17,7 +17,19 @@ import { RiskTimelineChart } from '../components/Charts';
 import RiskGauge from '../components/RiskGauge';
 import VideoFeed from '../components/VideoFeed';
 import { api, getToken } from '../services/api';
+import { resetAudioCooldowns, stopAlertSound, unlockAudio } from '../services/audioAlerts';
 import { MonitorSocket } from '../services/monitorSocket';
+
+const SEVERITY_RANK = { warning: 1, high: 2, critical: 3 };
+const CATEGORY_RANK = { alcohol_risk: 1, drowsiness: 2, cardiac_distress: 3 };
+
+function pickHighestPriorityIncident(incidents) {
+  return [...incidents].sort((a, b) => {
+    const sevDiff = (SEVERITY_RANK[b.severity] || 0) - (SEVERITY_RANK[a.severity] || 0);
+    if (sevDiff !== 0) return sevDiff;
+    return (CATEGORY_RANK[b.category] || 0) - (CATEGORY_RANK[a.category] || 0);
+  })[0];
+}
 
 export default function Monitor() {
   const [isMonitoring, setIsMonitoring] = useState(false);
@@ -31,6 +43,8 @@ export default function Monitor() {
   const [activeAlert, setActiveAlert] = useState(null);
   const [recentSessionAlerts, setRecentSessionAlerts] = useState([]);
   const [audioEnabled, setAudioEnabled] = useState(true);
+  const [audioBlocked, setAudioBlocked] = useState(false);
+  const [audioNotice, setAudioNotice] = useState('');
   const [cameraError, setCameraError] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -63,12 +77,34 @@ export default function Monitor() {
       }
     });
     return () => {
+      stopAlertSound();
       socketRef.current?.disconnect();
       socketRef.current = null;
     };
   }, [loadRuntimeStatus]);
 
+  const handleEnableAudio = useCallback(async () => {
+    const res = await unlockAudio();
+    setAudioBlocked(res.blocked);
+    setAudioNotice(res.blocked ? res.message : '');
+    return res;
+  }, []);
+
+  const handleToggleAudio = useCallback(() => {
+    const next = !audioEnabled;
+    setAudioEnabled(next);
+    if (!next) {
+      stopAlertSound();
+      setAudioBlocked(false);
+      setAudioNotice('');
+    } else {
+      handleEnableAudio();
+    }
+  }, [audioEnabled, handleEnableAudio]);
+
   const cleanupMonitoring = useCallback(async (sid) => {
+    stopAlertSound();
+    resetAudioCooldowns();
     socketRef.current?.disconnect();
     socketRef.current = null;
     setIsMonitoring(false);
@@ -92,6 +128,15 @@ export default function Monitor() {
     setErrorMsg('');
     setCameraError('');
     setStatusError('');
+
+    // Unlock Web Audio synchronously within the Start Monitoring user gesture
+    // BEFORE any await so browsers allow subsequent alert sounds over WebSocket.
+    if (audioEnabled) {
+      unlockAudio().then((res) => {
+        setAudioBlocked(res.blocked);
+        setAudioNotice(res.blocked ? res.message : '');
+      });
+    }
 
     const token = getToken();
     if (!token) {
@@ -178,9 +223,9 @@ export default function Monitor() {
               },
             ]);
             if (Array.isArray(msg.saved_incidents) && msg.saved_incidents.length > 0) {
-              const latest = msg.saved_incidents[msg.saved_incidents.length - 1];
-              setActiveAlert(latest);
-              setRecentSessionAlerts((prev) => [...msg.saved_incidents.reverse(), ...prev].slice(0, 8));
+              const priorityAlert = pickHighestPriorityIncident(msg.saved_incidents);
+              setActiveAlert(priorityAlert);
+              setRecentSessionAlerts((prev) => [...[...msg.saved_incidents].reverse(), ...prev].slice(0, 8));
             }
           }
         },
@@ -220,6 +265,8 @@ export default function Monitor() {
   }, []);
 
   const handleReset = () => {
+    stopAlertSound();
+    resetAudioCooldowns();
     socketRef.current?.sendReset();
     setRiskHistory([]);
     setActiveAlert(null);
@@ -290,7 +337,7 @@ export default function Monitor() {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => setAudioEnabled((v) => !v)}
+            onClick={handleToggleAudio}
             className="btn-secondary"
           >
             {audioEnabled ? <Volume2 className="h-4 w-4 text-emerald-400" /> : <VolumeX className="h-4 w-4 text-slate-400" />}
@@ -329,11 +376,30 @@ export default function Monitor() {
         </div>
       )}
 
+      {audioEnabled && audioBlocked && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-950/50 px-4 py-2.5 text-sm text-amber-200">
+          <span>{audioNotice || 'Browser blocked warning audio playback.'}</span>
+          <button type="button" onClick={handleEnableAudio} className="btn-secondary !px-3 !py-1 text-xs">
+            Enable Audio
+          </button>
+        </div>
+      )}
+
       {/* Active alert banner */}
       <AlertBanner
         alert={activeAlert}
         audioEnabled={audioEnabled}
-        onToggleAudio={() => setAudioEnabled((v) => !v)}
+        audioBlocked={audioBlocked}
+        onToggleAudio={handleToggleAudio}
+        onEnableAudio={handleEnableAudio}
+        onAudioBlocked={(blocked) => {
+          setAudioBlocked(blocked);
+          setAudioNotice(
+            blocked
+              ? 'Browser blocked warning audio. Click Enable Audio to allow alarm sounds.'
+              : ''
+          );
+        }}
         onDismiss={() => setActiveAlert(null)}
       />
 

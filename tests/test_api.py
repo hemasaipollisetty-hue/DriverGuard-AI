@@ -3,47 +3,130 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import dataclasses
 import os
 import secrets
 import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
+
 import cv2
 import numpy as np
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import sessionmaker
 
-# Isolate tests on a temporary SQLite file with ephemeral credentials
-_tmp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-_tmp_db.close()
-_ADMIN_EMAIL = "admin@test.example.com"
-_ADMIN_PASSWORD = secrets.token_urlsafe(18)
-_DRIVER_EMAIL = "driver@test.example.com"
-_DRIVER_PASSWORD = secrets.token_urlsafe(18)
-os.environ["DATABASE_URL"] = f"sqlite:///{_tmp_db.name}"
-os.environ["JWT_SECRET_KEY"] = secrets.token_urlsafe(32)
-os.environ["ENABLE_MEDIAPIPE"] = "false"
-os.environ["ENABLE_YOLO"] = "false"
-os.environ["SEED_DEMO_USERS"] = "true"
-os.environ["DEFAULT_ADMIN_EMAIL"] = _ADMIN_EMAIL
-os.environ["DEFAULT_ADMIN_PASSWORD"] = _ADMIN_PASSWORD
-os.environ["DEFAULT_DRIVER_EMAIL"] = _DRIVER_EMAIL
-os.environ["DEFAULT_DRIVER_PASSWORD"] = _DRIVER_PASSWORD
+# Ensure required env var exists if running standalone without a local .env file
+os.environ.setdefault("JWT_SECRET_KEY", secrets.token_urlsafe(32))
 
-from backend.app.main import app  # noqa: E402
+from backend.app import alerts, config, main, risk_engine, security  # noqa: E402
+from backend.app.api import drivers, monitor  # noqa: E402
+from backend.app.db import connection, seed  # noqa: E402
+from backend.app.detectors import alcohol, distress, drowsiness  # noqa: E402
+
+_SETTINGS_MODULES = (
+    config,
+    main,
+    security,
+    alerts,
+    risk_engine,
+    drivers,
+    monitor,
+    connection,
+    seed,
+    alcohol,
+    distress,
+    drowsiness,
+)
 
 
 class TestAPI(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.client_ctx = TestClient(app)
+        # Create a brand-new isolated temporary SQLite database for this test run
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        cls._db_path = Path(tmp.name)
+        db_url = f"sqlite:///{cls._db_path.as_posix()}"
+
+        # Ephemeral per-run credentials & secret (never touches real .env or DB)
+        cls._admin_email = "admin@test.example.com"
+        cls._admin_password = secrets.token_urlsafe(18)
+        cls._driver_email = "driver@test.example.com"
+        cls._driver_password = secrets.token_urlsafe(18)
+        test_secret = secrets.token_urlsafe(32)
+
+        cls._test_settings = dataclasses.replace(
+            config.settings,
+            database_url=db_url,
+            jwt_secret_key=test_secret,
+            enable_mediapipe=False,
+            enable_yolo=False,
+            seed_demo_users=True,
+            default_admin_email=cls._admin_email,
+            default_admin_password=cls._admin_password,
+            default_driver_email=cls._driver_email,
+            default_driver_password=cls._driver_password,
+        )
+
+        # Build an isolated SQLAlchemy engine & SessionLocal bound strictly to the temp DB
+        cls._test_engine = create_engine(
+            db_url,
+            connect_args={"check_same_thread": False},
+            pool_pre_ping=True,
+            future=True,
+        )
+
+        @event.listens_for(cls._test_engine, "connect")
+        def _set_sqlite_fk(dbapi_connection, _connection_record):
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON;")
+            cursor.close()
+
+        cls._test_session_local = sessionmaker(
+            bind=cls._test_engine,
+            autoflush=False,
+            autocommit=False,
+            expire_on_commit=False,
+        )
+
+        # Patch settings, engine, and SessionLocal across all modules regardless of import order
+        cls._stack = contextlib.ExitStack()
+        for mod in _SETTINGS_MODULES:
+            if hasattr(mod, "settings"):
+                cls._stack.enter_context(mock.patch.object(mod, "settings", cls._test_settings))
+        cls._stack.enter_context(mock.patch.object(connection, "engine", cls._test_engine))
+        cls._stack.enter_context(mock.patch.object(connection, "SessionLocal", cls._test_session_local))
+        cls._stack.enter_context(mock.patch.object(main, "SessionLocal", cls._test_session_local))
+        cls._stack.enter_context(mock.patch.object(monitor, "SessionLocal", cls._test_session_local))
+
+        # Ensure no stale REST pipelines remain from earlier tests
+        monitor._rest_pipelines.clear()
+
+        cls.client_ctx = TestClient(main.app)
         cls.client = cls.client_ctx.__enter__()
 
     @classmethod
     def tearDownClass(cls):
-        cls.client_ctx.__exit__(None, None, None)
         try:
-            os.unlink(_tmp_db.name)
-        except OSError:
-            pass
+            for pipeline in monitor._rest_pipelines.values():
+                pipeline.close()
+            monitor._rest_pipelines.clear()
+            cls.client_ctx.__exit__(None, None, None)
+        finally:
+            try:
+                cls._test_engine.dispose()
+            finally:
+                cls._stack.close()
+                for suffix in ("", "-wal", "-shm", "-journal"):
+                    p = Path(str(cls._db_path) + suffix)
+                    try:
+                        if p.exists():
+                            p.unlink()
+                    except OSError:
+                        pass
 
     def _login(self, email: str, password: str) -> str:
         resp = self.client.post("/api/auth/login", json={"email": email, "password": password})
@@ -84,14 +167,14 @@ class TestAPI(unittest.TestCase):
         self.assertEqual(blocked.status_code, 403)
 
         # Admin MUST succeed
-        admin_token = self._login(_ADMIN_EMAIL, _ADMIN_PASSWORD)
+        admin_token = self._login(self._admin_email, self._admin_password)
         admin_headers = {"Authorization": f"Bearer {admin_token}"}
         ok = self.client.get("/api/drivers/admin/summary", headers=admin_headers)
         self.assertEqual(ok.status_code, 200)
         self.assertGreaterEqual(ok.json()["totals"]["drivers"], 2)
 
     def test_session_frame_analysis_and_websocket(self):
-        token = self._login(_DRIVER_EMAIL, _DRIVER_PASSWORD)
+        token = self._login(self._driver_email, self._driver_password)
         headers = {"Authorization": f"Bearer {token}"}
 
         sess = self.client.post("/api/sessions/start", json={"camera_label": "Unit Test Cam"}, headers=headers)
