@@ -23,7 +23,10 @@ import numpy as np
 from backend.app.config import ThresholdConfig, settings
 from backend.app.detectors.types import BoundingBox, DrowsinessResult
 
-# MediaPipe Face Mesh landmark indices
+# MediaPipe Face Mesh landmark indices (all < 468, compatible with refine_landmarks=False)
+# Note: image-left eye [33..144] corresponds to subject's anatomical RIGHT eye in MediaPipe topology;
+# image-right eye [362..380] corresponds to subject's anatomical LEFT eye. Both use valid
+# [outer/inner, upper1, upper2, inner/outer, lower2, lower1] ordering for 6-point EAR.
 LEFT_EYE_IDX = [33, 160, 158, 133, 153, 144]
 RIGHT_EYE_IDX = [362, 385, 387, 263, 373, 380]
 # Mouth outer/inner pairs for MAR: left(78), right(308), top1(13), bot1(14), top2(82), bot2(87), top3(312), bot3(317)
@@ -183,7 +186,8 @@ class DrowsinessDetector:
         self._blink_timestamps: Deque[float] = deque()
         self._prolonged_closure_timestamps: Deque[float] = deque()
         self._current_closure_counted: bool = False
-        self._closure_history: Deque[Tuple[float, bool]] = deque()
+        self._closure_history: Deque[Tuple[float, bool, bool]] = deque()  # (ts, closed, after_gap)
+        self._next_sample_after_gap: bool = False
         self._total_blinks: int = 0
         self._baseline_face_y: Optional[float] = None
         self._consecutive_eye_misses: int = 0
@@ -194,6 +198,17 @@ class DrowsinessDetector:
         self._smooth_pitch: Optional[float] = None
         self._smooth_yaw: Optional[float] = None
         self._smooth_roll: Optional[float] = None
+
+        # Per-driver open-eye EAR baseline calibration (prevents false alerts for narrow eyes / camera angles)
+        self._ear_calibration_samples: List[float] = []
+        self._baseline_open_ear: Optional[float] = None
+        self._ear_calibration_max_samples: int = 12
+        self._ear_calibration_min_samples: int = 4
+        self._ear_calibration_min_valid: float = 0.15
+        self._ear_close_ratio: float = 0.72
+        self._ear_close_floor: float = 0.11
+        self._ear_hysteresis_ratio: float = 1.12
+        self._ear_asymmetry_ignore_diff: float = 0.10
 
         # Neutral upright head-pose calibration (collected at monitoring start)
         self._calibration_samples: List[Tuple[float, float, float]] = []
@@ -241,6 +256,7 @@ class DrowsinessDetector:
         self._prolonged_closure_timestamps.clear()
         self._current_closure_counted = False
         self._closure_history.clear()
+        self._next_sample_after_gap = False
         self._total_blinks = 0
         self._baseline_face_y = None
         self._consecutive_eye_misses = 0
@@ -249,6 +265,8 @@ class DrowsinessDetector:
         self._smooth_pitch = None
         self._smooth_yaw = None
         self._smooth_roll = None
+        self._ear_calibration_samples.clear()
+        self._baseline_open_ear = None
         self._calibration_samples.clear()
         self._pose_offset = None
 
@@ -260,12 +278,81 @@ class DrowsinessDetector:
         self._prev_eyes_closed = False
         self._current_closure_counted = False
         self._last_frame_ts = None
+        self._next_sample_after_gap = True
 
     @staticmethod
     def _ema(prev: Optional[float], value: float, alpha: float) -> float:
         if prev is None:
             return value
         return alpha * value + (1.0 - alpha) * prev
+
+    def _effective_ear_thresholds(self) -> Tuple[float, float]:
+        """Return (close_threshold, reopen_threshold) personalized to the driver's open-eye baseline.
+
+        Never lowers the global configured threshold for wide-eyed drivers, and uses a
+        safety floor so genuinely closed eyes remain detectable.
+        """
+        if self._baseline_open_ear is None:
+            close_t = self.t.ear_closed_threshold
+        else:
+            personal_close = max(self._ear_close_floor, self._baseline_open_ear * self._ear_close_ratio)
+            close_t = min(self.t.ear_closed_threshold, personal_close)
+        reopen_t = min(self.t.ear_closed_threshold, close_t * self._ear_hysteresis_ratio)
+        return close_t, max(close_t, reopen_t)
+
+    def _classify_eyes_closed(
+        self,
+        ear: float,
+        left_ear: float,
+        right_ear: float,
+        *,
+        head_pitch: Optional[float],
+        head_yaw: Optional[float],
+        brightness: float,
+    ) -> bool:
+        """Classify bilateral eye closure using per-driver open-eye baseline, hysteresis, and asymmetry guard."""
+        forward_facing = (
+            (head_pitch is None or abs(head_pitch) <= 22.0)
+            and (head_yaw is None or abs(head_yaw) <= 22.0)
+        )
+
+        # Collect open-eye baseline samples only on reliable, forward-facing, lit frames
+        # and NEVER calibrate on shut eyes (ear < _ear_calibration_min_valid).
+        if (
+            len(self._ear_calibration_samples) < self._ear_calibration_max_samples
+            and forward_facing
+            and brightness >= 35.0
+            and ear >= self._ear_calibration_min_valid
+            and abs(left_ear - right_ear) <= self._ear_asymmetry_ignore_diff
+        ):
+            self._ear_calibration_samples.append(ear)
+            if len(self._ear_calibration_samples) >= self._ear_calibration_min_samples:
+                # 75th percentile ignores accidental blinks during initial calibration
+                self._baseline_open_ear = float(np.percentile(self._ear_calibration_samples, 75))
+
+        # During the first 3 calibration frames with plausible open eyes, avoid falsely starting a closure streak
+        if (
+            self._baseline_open_ear is None
+            and len(self._ear_calibration_samples) > 0
+            and forward_facing
+            and brightness >= 35.0
+            and ear >= self._ear_calibration_min_valid
+        ):
+            return False
+
+        # Ignore unilateral occlusion / wink / strong side shadow when the other eye is clearly open
+        ref_open = self._baseline_open_ear if self._baseline_open_ear is not None else 0.26
+        if (
+            abs(left_ear - right_ear) > self._ear_asymmetry_ignore_diff
+            and max(left_ear, right_ear) >= max(self._ear_calibration_min_valid, ref_open * 0.85)
+        ):
+            return False
+
+        close_thresh, reopen_thresh = self._effective_ear_thresholds()
+        if self._prev_eyes_closed:
+            # Hysteresis: stay closed until eyes clearly reopen above reopen_thresh
+            return ear < reopen_thresh
+        return ear < close_thresh
 
     def _calibrate_and_smooth_pose(
         self,
@@ -398,24 +485,27 @@ class DrowsinessDetector:
         while self._prolonged_closure_timestamps and self._prolonged_closure_timestamps[0] < cutoff:
             self._prolonged_closure_timestamps.popleft()
 
-        self._closure_history.append((timestamp, eyes_closed))
+        after_gap = self._next_sample_after_gap
+        self._next_sample_after_gap = False
+        self._closure_history.append((timestamp, eyes_closed, after_gap))
         while self._closure_history and self._closure_history[0][0] < cutoff:
             self._closure_history.popleft()
 
         # True TIME-WEIGHTED PERCLOS: closed-eye duration / total observed duration
+        # Skip intervals crossing a tracking interruption / face-loss gap.
         if len(self._closure_history) >= 2:
             closed_time = 0.0
             total_time = 0.0
-            prev_ts, prev_closed = self._closure_history[0]
-            for cur_ts, cur_closed in list(self._closure_history)[1:]:
+            prev_ts, prev_closed, _ = self._closure_history[0]
+            for cur_ts, cur_closed, cur_after_gap in list(self._closure_history)[1:]:
                 dt = cur_ts - prev_ts
-                if 0.0 < dt <= self._max_frame_gap_sec:
+                if (not cur_after_gap) and (0.0 < dt <= self._max_frame_gap_sec):
                     total_time += dt
                     if prev_closed:
                         closed_time += dt
                 prev_ts, prev_closed = cur_ts, cur_closed
             perclos = (closed_time / total_time) if total_time > 0.0 else 0.0
-            span = max(1.0, timestamp - self._closure_history[0][0])
+            span = max(1.0, total_time)
             window_minutes = min(60.0, max(10.0, span)) / 60.0
             blink_rate = len(self._blink_timestamps) / window_minutes
         else:
@@ -632,12 +722,25 @@ class DrowsinessDetector:
         left_ear = raw_left_ear
         right_ear = raw_right_ear
 
-        eyes_closed = ear < self.t.ear_closed_threshold
-        yawning = mar > self.t.mar_yawn_threshold
-
+        # Compute calibrated head pose before EAR baseline classification so calibration
+        # only samples forward-facing upright frames (never steep downward gazes).
         pose_pts = np.array([pt(i) for i in POSE_IDX], dtype=np.float64)
         raw_pose = estimate_head_pose(pose_pts, w, h)
-        head_pitch, head_yaw, head_roll = self._calibrate_and_smooth_pose(raw_pose, eyes_closed=eyes_closed)
+        if self._baseline_open_ear is None:
+            provisional_closed = ear < self._ear_calibration_min_valid
+        else:
+            provisional_closed = ear < self._effective_ear_thresholds()[0]
+        head_pitch, head_yaw, head_roll = self._calibrate_and_smooth_pose(raw_pose, eyes_closed=provisional_closed)
+
+        eyes_closed = self._classify_eyes_closed(
+            ear,
+            left_ear,
+            right_ear,
+            head_pitch=head_pitch,
+            head_yaw=head_yaw,
+            brightness=brightness,
+        )
+        yawning = mar > self.t.mar_yawn_threshold
 
         eye_closed_dur, yawn_dur, blink_rate, perclos = self._update_temporal_metrics(timestamp, eyes_closed, yawning)
         score, status, reasons = self._score_metrics(

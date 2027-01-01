@@ -172,6 +172,82 @@ class TestDrowsinessDetector(unittest.TestCase):
         self.assertIsNone(det._eye_closed_since)
         self.assertFalse(det._prev_eyes_closed)
 
+    def test_low_baseline_open_ear_at_3fps_no_false_alert_and_real_closure_still_triggers(self):
+        # Exact regression for production readings: open eyes EAR=0.173 (left 0.19, right 0.16) at 3 FPS
+        det = DrowsinessDetector(enable_mediapipe=False)
+        dt = 1.0 / 3.0
+        for i in range(60):  # 20s sitting normally with eyes open
+            ts = i * dt
+            # Include one natural 1-frame blink around 10s
+            if i == 30:
+                l_ear, r_ear = 0.10, 0.09
+            else:
+                l_ear, r_ear = 0.19, 0.156
+            raw_ear = (l_ear + r_ear) / 2.0
+            det._smooth_ear = det._ema(det._smooth_ear, raw_ear, alpha=0.70)
+            closed = det._classify_eyes_closed(
+                det._smooth_ear, l_ear, r_ear, head_pitch=0.0, head_yaw=0.0, brightness=120.0
+            )
+            dur, ydur, br, perclos = det._update_temporal_metrics(ts, eyes_closed=closed, yawning=False)
+            score, status, _ = det._score_metrics(dur, ydur, br, perclos, 0.0, 0.0, 120.0, timestamp=ts)
+            self.assertEqual(status, "alert", f"False alert at frame {i}: score={score}, closed={closed}")
+            self.assertLess(perclos, 0.10)
+        self.assertEqual(det._total_blinks, 1)
+
+        # Now driver genuinely closes eyes (EAR=0.095) for ~3.6s at 3 FPS -> MUST trigger drowsiness
+        last_score, last_status, last_reasons, last_dur = 0.0, "alert", [], 0.0
+        for j in range(12):
+            ts = (60 + j) * dt
+            l_ear, r_ear = 0.10, 0.09
+            raw_ear = (l_ear + r_ear) / 2.0
+            det._smooth_ear = det._ema(det._smooth_ear, raw_ear, alpha=0.70)
+            closed = det._classify_eyes_closed(
+                det._smooth_ear, l_ear, r_ear, head_pitch=0.0, head_yaw=0.0, brightness=120.0
+            )
+            last_dur, ydur, br, perclos = det._update_temporal_metrics(ts, eyes_closed=closed, yawning=False)
+            last_score, last_status, last_reasons = det._score_metrics(
+                last_dur, ydur, br, perclos, 0.0, 0.0, 120.0, timestamp=ts
+            )
+        self.assertGreaterEqual(last_dur, 3.0)
+        self.assertIn(last_status, {"drowsy", "severe_drowsy"})
+        self.assertGreaterEqual(last_score, 60.0)
+        self.assertTrue(any("eye closure" in r.lower() for r in last_reasons))
+
+    def test_starting_with_eyes_closed_never_calibrates_as_open(self):
+        det = DrowsinessDetector(enable_mediapipe=False)
+        for _ in range(10):
+            closed = det._classify_eyes_closed(0.09, 0.09, 0.09, head_pitch=0.0, head_yaw=0.0, brightness=120.0)
+            self.assertTrue(closed)
+        self.assertIsNone(det._baseline_open_ear)
+        close_t, _ = det._effective_ear_thresholds()
+        self.assertEqual(close_t, det.t.ear_closed_threshold)
+
+    def test_wide_eyes_preserve_global_threshold(self):
+        det = DrowsinessDetector(enable_mediapipe=False)
+        for _ in range(10):
+            closed = det._classify_eyes_closed(0.32, 0.32, 0.32, head_pitch=0.0, head_yaw=0.0, brightness=120.0)
+            self.assertFalse(closed)
+        close_t, _ = det._effective_ear_thresholds()
+        self.assertEqual(close_t, det.t.ear_closed_threshold)
+
+    def test_unilateral_eye_occlusion_does_not_trigger_bilateral_closure(self):
+        det = DrowsinessDetector(enable_mediapipe=False)
+        for _ in range(6):
+            det._classify_eyes_closed(0.25, 0.25, 0.25, head_pitch=0.0, head_yaw=0.0, brightness=120.0)
+        # One eye occluded/winking (0.09), other eye clearly open (0.25) -> mean 0.17 < 0.18, must NOT close
+        closed = det._classify_eyes_closed(0.17, 0.25, 0.09, head_pitch=0.0, head_yaw=0.0, brightness=120.0)
+        self.assertFalse(closed)
+
+    def test_perclos_ignores_face_loss_gap(self):
+        det = DrowsinessDetector(enable_mediapipe=False)
+        det._update_temporal_metrics(0.0, eyes_closed=False, yawning=False)
+        det._update_temporal_metrics(0.5, eyes_closed=False, yawning=False)
+        det._update_temporal_metrics(1.0, eyes_closed=True, yawning=False)
+        det._clear_active_streaks()  # Face disappears for 1.2s
+        det._update_temporal_metrics(2.2, eyes_closed=False, yawning=False)
+        _, _, _, perclos = det._update_temporal_metrics(2.7, eyes_closed=False, yawning=False)
+        self.assertEqual(perclos, 0.0)
+
     def test_analyze_blank_frame_reports_no_face(self):
         det = DrowsinessDetector(enable_mediapipe=False)
         frame = np.full((240, 320, 3), 100, dtype=np.uint8)
