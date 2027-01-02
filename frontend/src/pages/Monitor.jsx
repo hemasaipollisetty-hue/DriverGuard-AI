@@ -17,7 +17,14 @@ import { RiskTimelineChart } from '../components/Charts';
 import RiskGauge from '../components/RiskGauge';
 import VideoFeed from '../components/VideoFeed';
 import { api, getToken } from '../services/api';
-import { resetAudioCooldowns, stopAlertSound, unlockAudio } from '../services/audioAlerts';
+import {
+  getAudioStatus,
+  playTestSound,
+  resetAudioState,
+  stopAlertSound,
+  subscribeAudioStatus,
+  unlockAudio,
+} from '../services/audioAlerts';
 import { MonitorSocket } from '../services/monitorSocket';
 
 const SEVERITY_RANK = { warning: 1, high: 2, critical: 3 };
@@ -43,8 +50,10 @@ export default function Monitor() {
   const [activeAlert, setActiveAlert] = useState(null);
   const [recentSessionAlerts, setRecentSessionAlerts] = useState([]);
   const [audioEnabled, setAudioEnabled] = useState(true);
+  const [audioReady, setAudioReady] = useState(() => getAudioStatus().ready);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [audioNotice, setAudioNotice] = useState('');
+  const [audioTestStatus, setAudioTestStatus] = useState('');
   const [cameraError, setCameraError] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -56,6 +65,7 @@ export default function Monitor() {
   const socketRef = useRef(null);
   const activeSessionRef = useRef(null);
   const startingRef = useRef(false);
+  const normalFramesRef = useRef(0);
 
   const loadRuntimeStatus = useCallback(async () => {
     setStatusError('');
@@ -76,35 +86,85 @@ export default function Monitor() {
         setErrorMsg(err.message);
       }
     });
+    const unsubscribeAudio = subscribeAudioStatus((status) => {
+      setAudioReady(status.ready);
+      if (status.ready) {
+        setAudioBlocked(false);
+      } else if (status.blocked) {
+        setAudioBlocked(true);
+      }
+    });
     return () => {
+      unsubscribeAudio();
       stopAlertSound();
       socketRef.current?.disconnect();
       socketRef.current = null;
     };
   }, [loadRuntimeStatus]);
 
+  const handleAudioBlocked = useCallback((blocked) => {
+    setAudioBlocked(blocked);
+    if (blocked) {
+      setAudioReady(false);
+      setAudioNotice('Browser blocked warning audio. Click Enable Audio to allow alarm sounds.');
+    } else {
+      setAudioReady(getAudioStatus().ready);
+      setAudioNotice('');
+    }
+  }, []);
+
   const handleEnableAudio = useCallback(async () => {
     const res = await unlockAudio();
+    setAudioReady(res.ready);
     setAudioBlocked(res.blocked);
     setAudioNotice(res.blocked ? res.message : '');
     return res;
   }, []);
 
+  const handleTestAudio = useCallback(async () => {
+    setAudioEnabled(true);
+    const res = await playTestSound();
+    setAudioReady(res.ready);
+    setAudioBlocked(res.blocked);
+    if (res.played) {
+      setAudioNotice('');
+      setAudioTestStatus('Test chime played');
+      setTimeout(() => setAudioTestStatus(''), 3000);
+    } else {
+      setAudioTestStatus('');
+      setAudioNotice(res.message || 'Browser blocked test sound playback.');
+    }
+  }, []);
+
   const handleToggleAudio = useCallback(() => {
-    const next = !audioEnabled;
-    setAudioEnabled(next);
-    if (!next) {
+    if (audioEnabled && audioReady) {
+      // Truly active -> mute
+      setAudioEnabled(false);
       stopAlertSound();
       setAudioBlocked(false);
       setAudioNotice('');
-    } else {
-      handleEnableAudio();
+      setAudioTestStatus('');
+      return;
     }
-  }, [audioEnabled, handleEnableAudio]);
+    // Either muted OR enabled-but-not-yet-unlocked -> unlock AND play audible test chime
+    setAudioEnabled(true);
+    playTestSound().then((res) => {
+      setAudioReady(res.ready);
+      setAudioBlocked(res.blocked);
+      if (res.played) {
+        setAudioNotice('');
+        setAudioTestStatus('Sound verified');
+        setTimeout(() => setAudioTestStatus(''), 2500);
+      } else {
+        setAudioTestStatus('');
+        setAudioNotice(res.message || 'Browser blocked warning audio playback.');
+      }
+    });
+  }, [audioEnabled, audioReady]);
 
   const cleanupMonitoring = useCallback(async (sid) => {
-    stopAlertSound();
-    resetAudioCooldowns();
+    resetAudioState();
+    normalFramesRef.current = 0;
     socketRef.current?.disconnect();
     socketRef.current = null;
     setIsMonitoring(false);
@@ -133,6 +193,7 @@ export default function Monitor() {
     // BEFORE any await so browsers allow subsequent alert sounds over WebSocket.
     if (audioEnabled) {
       unlockAudio().then((res) => {
+        setAudioReady(res.ready);
         setAudioBlocked(res.blocked);
         setAudioNotice(res.blocked ? res.message : '');
       });
@@ -222,10 +283,27 @@ export default function Monitor() {
                 distress: Math.round(msg.distress?.score ?? 0),
               },
             ]);
-            if (Array.isArray(msg.saved_incidents) && msg.saved_incidents.length > 0) {
-              const priorityAlert = pickHighestPriorityIncident(msg.saved_incidents);
+            const incomingIncidents = Array.isArray(msg.saved_incidents) && msg.saved_incidents.length > 0
+              ? msg.saved_incidents
+              : Array.isArray(msg.risk?.triggered_alerts) && msg.risk.triggered_alerts.length > 0
+              ? msg.risk.triggered_alerts.map((tr) => ({ ...tr, timestamp: msg.timestamp }))
+              : [];
+
+            if (incomingIncidents.length > 0) {
+              normalFramesRef.current = 0;
+              const priorityAlert = pickHighestPriorityIncident(incomingIncidents);
               setActiveAlert(priorityAlert);
-              setRecentSessionAlerts((prev) => [...[...msg.saved_incidents].reverse(), ...prev].slice(0, 8));
+              if (Array.isArray(msg.saved_incidents) && msg.saved_incidents.length > 0) {
+                setRecentSessionAlerts((prev) => [...[...msg.saved_incidents].reverse(), ...prev].slice(0, 8));
+              }
+            } else if (msg.risk?.level === 'normal') {
+              // Auto-stop repeating emergency sound once driver genuinely recovers to normal
+              normalFramesRef.current += 1;
+              if (normalFramesRef.current >= 5) {
+                stopAlertSound();
+              }
+            } else {
+              normalFramesRef.current = 0;
             }
           }
         },
@@ -251,6 +329,7 @@ export default function Monitor() {
   const handleCameraError = useCallback((msg) => {
     setCameraError(msg);
     if (msg && activeSessionRef.current) {
+      resetAudioState();
       setErrorMsg(msg);
       // Release session & socket cleanly if webcam fails after startup
       socketRef.current?.disconnect();
@@ -265,8 +344,8 @@ export default function Monitor() {
   }, []);
 
   const handleReset = () => {
-    stopAlertSound();
-    resetAudioCooldowns();
+    resetAudioState();
+    normalFramesRef.current = 0;
     socketRef.current?.sendReset();
     setRiskHistory([]);
     setActiveAlert(null);
@@ -339,9 +418,39 @@ export default function Monitor() {
             type="button"
             onClick={handleToggleAudio}
             className="btn-secondary"
+            title={
+              !audioEnabled
+                ? 'Enable warning audio'
+                : audioReady
+                ? 'Audio active — click to mute'
+                : 'Click to activate warning audio in this browser'
+            }
           >
-            {audioEnabled ? <Volume2 className="h-4 w-4 text-emerald-400" /> : <VolumeX className="h-4 w-4 text-slate-400" />}
-            <span>{audioEnabled ? 'Audio On' : 'Muted'}</span>
+            {!audioEnabled ? (
+              <>
+                <VolumeX className="h-4 w-4 text-slate-400" />
+                <span>Muted</span>
+              </>
+            ) : audioReady ? (
+              <>
+                <Volume2 className="h-4 w-4 text-emerald-400" />
+                <span>Audio On</span>
+              </>
+            ) : (
+              <>
+                <Volume2 className="h-4 w-4 text-amber-400" />
+                <span>{audioBlocked ? 'Audio Blocked' : 'Enable Audio'}</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleTestAudio}
+            className="btn-secondary"
+            title="Play a test chime to verify speaker output"
+          >
+            <span>{audioTestStatus || 'Test Sound'}</span>
           </button>
 
           {isMonitoring && (
@@ -391,15 +500,8 @@ export default function Monitor() {
         audioEnabled={audioEnabled}
         audioBlocked={audioBlocked}
         onToggleAudio={handleToggleAudio}
-        onEnableAudio={handleEnableAudio}
-        onAudioBlocked={(blocked) => {
-          setAudioBlocked(blocked);
-          setAudioNotice(
-            blocked
-              ? 'Browser blocked warning audio. Click Enable Audio to allow alarm sounds.'
-              : ''
-          );
-        }}
+        onEnableAudio={handleTestAudio}
+        onAudioBlocked={handleAudioBlocked}
         onDismiss={() => setActiveAlert(null)}
       />
 

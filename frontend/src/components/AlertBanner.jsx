@@ -32,33 +32,49 @@ export default function AlertBanner({
   onAudioBlocked,
   onDismiss,
 }) {
-  const lastEventKeyRef = useRef(null);
+  const onAudioBlockedRef = useRef(onAudioBlocked);
+  onAudioBlockedRef.current = onAudioBlocked;
+
+  const lastHandledKeyRef = useRef(null);
 
   useEffect(() => {
     if (!audioEnabled) {
       stopAlertSound();
       return;
     }
-    if (!alert) return;
+    if (!alert) {
+      stopAlertSound();
+      lastHandledKeyRef.current = null;
+      return;
+    }
 
-    const key = `${alert.id || alert.category}-${alert.severity}-${alert.detected_at || alert.timestamp || ''}`;
-    if (lastEventKeyRef.current === key) return;
-    lastEventKeyRef.current = key;
+    const key =
+      alert.id !== undefined && alert.id !== null
+        ? `id:${alert.id}`
+        : `${alert.category || 'general'}:${alert.severity || 'warning'}:${alert.detected_at || alert.timestamp || ''}`;
+
+    if (lastHandledKeyRef.current === key) return;
+    lastHandledKeyRef.current = key;
 
     let cancelled = false;
-    playAlertSound(alert).then((result) => {
-      if (cancelled) return;
-      if (result.blocked) {
-        onAudioBlocked?.(true);
-      } else if (result.played) {
-        onAudioBlocked?.(false);
-      }
-    });
+    playAlertSound(alert)
+      .then((result) => {
+        if (cancelled) return;
+        if (result.blocked) {
+          onAudioBlockedRef.current?.(true);
+        } else if (result.played) {
+          onAudioBlockedRef.current?.(false);
+        }
+      })
+      .catch((err) => {
+        console.error('[AlertBanner] Unexpected audio playback error:', err);
+        if (!cancelled) onAudioBlockedRef.current?.(true);
+      });
 
     return () => {
       cancelled = true;
     };
-  }, [alert, audioEnabled, onAudioBlocked]);
+  }, [alert, audioEnabled]);
 
   useEffect(() => {
     return () => {
@@ -73,6 +89,7 @@ export default function AlertBanner({
 
   const handleDismiss = () => {
     stopAlertSound();
+    lastHandledKeyRef.current = null;
     onDismiss?.();
   };
 
@@ -104,7 +121,7 @@ export default function AlertBanner({
           {audioEnabled && audioBlocked && (
             <div className="pt-1 text-xs">
               <span className="opacity-90">
-                Browser blocked audio playback.{' '}
+                Browser blocked warning sound playback.{' '}
               </span>
               <button
                 type="button"
